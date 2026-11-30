@@ -524,7 +524,11 @@ def _select_pickup_time(page: Page, time_from: str, time_to: str, log: Callable[
 
 
 def _select_pvz_on_cdek(page: Page, pvz_code: str, pvz_address: str, log: Callable[[str], None]) -> bool:
-    """Открывает поиск ПВЗ (или использует уже открытое поле), вводит адрес/код и выбирает пункт."""
+    """
+    Открывает поиск ПВЗ, вводит адрес или точный код и выбирает строго нужный пункт:
+    код проверяется с границами слова (чтобы TLT8 никогда не выбрал TLT81 или TLT87),
+    с приоритетом на совпадение и кода, и адреса.
+    """
     code = (pvz_code or "").strip()
     addr = (pvz_address or "").strip()
     if not code and not addr:
@@ -536,9 +540,14 @@ def _select_pvz_on_cdek(page: Page, pvz_code: str, pvz_address: str, log: Callab
         addr,
         flags=re.IGNORECASE,
     ).strip()
-    query = code if code else short_addr
 
-    log(f"11. Выбираю ПВЗ: {query}...")
+    addr_tokens = [
+        tok
+        for tok in re.sub(r"[^a-zа-я0-9]+", " ", short_addr.lower().replace("ё", "е")).split()
+        if tok and tok not in {"ул", "улица", "д", "дом", "пр", "проспект", "корп", "к", "стр", "пом", "оф"}
+    ]
+
+    log(f"11. Выбираю ПВЗ: {code or short_addr} ({addr})...")
 
     search_selectors = [
         "input[placeholder*='Поиск по ПВЗ' i]",
@@ -583,51 +592,87 @@ def _select_pvz_on_cdek(page: Page, pvz_code: str, pvz_address: str, log: Callab
         log("[ВНИМАНИЕ] Поле поиска ПВЗ в СДЭК не найдено.")
         return False
 
-    try:
-        pvz_inp.scroll_into_view_if_needed(timeout=2000)
-        pvz_inp.click()
-        pvz_inp.press("ControlOrMeta+A")
-        pvz_inp.press("Backspace")
-        pvz_inp.type(query, delay=40)
-    except Exception as e:
-        log(f"[ВНИМАНИЕ] Ошибка ввода в поиск ПВЗ: {e}")
-        return False
-
-    page.wait_for_timeout(1800)
-
-    candidates = [c for c in (code, addr, short_addr) if c]
-    if short_addr:
-        first_part = short_addr.split(",")[0].strip()
-        if first_part and first_part not in candidates:
-            candidates.append(first_part)
-
-    picked_item = False
-    for cand in candidates:
+    def _try_search_and_pick(query_str: str) -> bool:
         try:
-            clicked = page.evaluate(
-                """(needle) => {
-                    const low = needle.toLowerCase();
-                    const els = Array.from(document.querySelectorAll('li, [role="option"], [class*="pvz" i], [class*="office" i], [class*="item" i], [class*="point" i], div, span'));
+            pvz_inp.scroll_into_view_if_needed(timeout=2000)
+            pvz_inp.click()
+            pvz_inp.press("ControlOrMeta+A")
+            pvz_inp.press("Backspace")
+            pvz_inp.type(query_str, delay=40)
+        except Exception as e:
+            log(f"[ВНИМАНИЕ] Ошибка ввода в поиск ПВЗ: {e}")
+            return False
+
+        page.wait_for_timeout(1800)
+
+        try:
+            picked = page.evaluate(
+                """({code, addrTokens}) => {
+                    const norm = (s) => (s || '').toLowerCase().replace(/ё/g, 'е').replace(/\\s+/g, ' ').trim();
+                    const esc = (s) => s.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');
+                    const codeRe = code ? new RegExp('(^|[^a-zа-я0-9])' + esc(norm(code)) + '([^a-zа-я0-9]|$)', 'i') : null;
+
+                    const els = Array.from(document.querySelectorAll(
+                        'li, [role="option"], [class*="pvz" i], [class*="office" i], [class*="item" i], [class*="point" i], div, span'
+                    ));
+
+                    let bestEl = null;
+                    let bestScore = -1;
+
                     for (let i = els.length - 1; i >= 0; i--) {
                         const el = els[i];
                         if (el.offsetParent === null || el.tagName === 'INPUT') continue;
-                        if (el.children.length > 3) continue;
-                        const txt = (el.innerText || el.textContent || '').trim().toLowerCase();
-                        if (txt.includes(low) && txt.length < 180) {
-                            el.scrollIntoView({block: 'center'});
-                            el.click();
-                            return true;
+                        if (el.children.length > 5) continue;
+                        const rawTxt = (el.innerText || el.textContent || '').trim();
+                        if (!rawTxt || rawTxt.length > 240) continue;
+                        const txt = norm(rawTxt);
+
+                        const hasExactCode = codeRe ? codeRe.test(txt) : false;
+                        let addrHits = 0;
+                        for (const tok of addrTokens) {
+                            if (txt.includes(tok)) addrHits++;
                         }
+                        const hasAllAddr = addrTokens.length > 0 && addrHits === addrTokens.length;
+
+                        let score = 0;
+                        if (hasExactCode && hasAllAddr) score = 100;
+                        else if (hasExactCode && addrHits > 0) score = 90 + addrHits;
+                        else if (hasExactCode) score = 80;
+                        else if (hasAllAddr) score = 70;
+                        else if (addrTokens.length >= 2 && addrHits >= addrTokens.length - 1) score = 50 + addrHits;
+
+                        if (score > bestScore) {
+                            bestScore = score;
+                            bestEl = el;
+                        }
+                    }
+
+                    if (bestEl && bestScore >= 50) {
+                        bestEl.scrollIntoView({block: 'center'});
+                        bestEl.click();
+                        return true;
                     }
                     return false;
                 }""",
-                cand,
+                {"code": code, "addrTokens": addr_tokens},
             )
-            if clicked:
-                picked_item = True
-                break
+            return bool(picked)
         except Exception:
-            continue
+            return False
+
+    # Сначала ищем по адресу (если он есть — он точнее, чем короткий код типа TLT8),
+    # а если не сработало — по коду ПВЗ со строгой проверкой границ слова
+    queries = []
+    if short_addr:
+        queries.append(short_addr)
+    if code and code not in queries:
+        queries.append(code)
+
+    picked_item = False
+    for q in queries:
+        if _try_search_and_pick(q):
+            picked_item = True
+            break
 
     page.wait_for_timeout(1000)
 
@@ -637,16 +682,16 @@ def _select_pvz_on_cdek(page: Page, pvz_code: str, pvz_address: str, log: Callab
             if btn.is_visible(timeout=1200):
                 btn.click(force=True, timeout=2500)
                 page.wait_for_timeout(800)
-                log(f"-> ПВЗ выбран: {query}")
+                log(f"-> ПВЗ выбран: {code or short_addr} ({addr})")
                 return True
         except Exception:
             pass
 
     if picked_item:
-        log(f"-> ПВЗ выбран из списка: {query}")
+        log(f"-> ПВЗ выбран из списка: {code or short_addr} ({addr})")
         return True
 
-    log(f"[ВНИМАНИЕ] Не удалось выбрать ПВЗ «{query}».")
+    log(f"[ВНИМАНИЕ] Не удалось выбрать ПВЗ «{code or short_addr}».")
     return False
 
 
