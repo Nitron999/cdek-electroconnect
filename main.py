@@ -679,18 +679,31 @@ def main(page: ft.Page):
 
     def render_pvz_list(_=None):
         t = th()
-        tokens = _extract_tokens(tf_pvz_search.value or "")
+        raw_query = (tf_pvz_search.value or "").strip().lower()
+        tokens = _extract_tokens(raw_query)
         t_filter = dd_pvz_type_filter.value
         selected_code = (tf_pvz_code.value or "").strip().lower()
         pvz_list_view.controls.clear()
 
+        # Если в фильтре введён точный код ПВЗ (например TLT8) — показываем ТОЛЬКО этот пункт,
+        # чтобы не вываливались TLT81, TLT87 и т.д.
+        exact_code_matches = [
+            it
+            for it in loaded_pvz
+            if raw_query
+            and (t_filter == "Все" or it.get("type") == t_filter)
+            and (it.get("code") or "").strip().lower() == raw_query
+        ]
+        source_items = exact_code_matches if exact_code_matches else loaded_pvz
+
         matched_count = 0
-        for item in loaded_pvz:
+        for item in source_items:
             if t_filter != "Все" and item.get("type") != t_filter:
                 continue
-            haystack = _norm_search_text(f"{item.get('code', '')} {item.get('address', '')} {item.get('city', '')}")
-            if tokens and not all(tok in haystack for tok in tokens):
-                continue
+            if not exact_code_matches:
+                haystack = _norm_search_text(f"{item.get('code', '')} {item.get('address', '')} {item.get('city', '')}")
+                if tokens and not all(tok in haystack for tok in tokens):
+                    continue
 
             matched_count += 1
             is_postamat = item.get("type") == "Постамат"
