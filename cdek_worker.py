@@ -68,6 +68,75 @@ def _resolve_pickup_slot(
     return target_date.strftime("%d.%m.%Y"), _fmt(start_m), _fmt(start_m + duration)
 
 
+def _close_autocomplete(page: Page) -> None:
+    """Закрывает всплывающие подсказки автозаполнения (ФИО/компании), чтобы они не перекрывали поле «Телефон»."""
+    try:
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(150)
+        page.evaluate("() => { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); }")
+        page.wait_for_timeout(150)
+    except Exception:
+        pass
+
+
+def _ensure_old_design(page: Page, log: Callable[[str], None]) -> bool:
+    """
+    Если СДЭК открыл новый дизайн (/delivery/desktop с кнопкой «Вернуть старый дизайн»),
+    автоматически переключает обратно на классическую форму «О заказе».
+    """
+    try:
+        url = (page.url or "").lower()
+        btn_loc = page.get_by_text("Вернуть старый дизайн", exact=False).first
+        is_new_design = ("/delivery/desktop" in url) or btn_loc.is_visible(timeout=500)
+        if not is_new_design:
+            return False
+
+        log("-> СДЭК открыл новый дизайн — нажимаю «Вернуть старый дизайн»...")
+        clicked = False
+        try:
+            if btn_loc.is_visible(timeout=1500):
+                btn_loc.scroll_into_view_if_needed(timeout=1500)
+                btn_loc.click(force=True, timeout=3000)
+                clicked = True
+        except Exception:
+            pass
+
+        if not clicked:
+            clicked = bool(
+                page.evaluate(
+                    """() => {
+                        const els = Array.from(document.querySelectorAll('button, a, div, span'));
+                        for (const el of els) {
+                            if (el.offsetParent === null || el.children.length > 3) continue;
+                            const t = (el.innerText || el.textContent || '').toLowerCase();
+                            if (t.includes('вернуть старый дизайн')) {
+                                el.click();
+                                return true;
+                            }
+                        }
+                        return false;
+                    }"""
+                )
+            )
+
+        if clicked:
+            page.wait_for_timeout(1500)
+            # Если вылезло окно опроса/подтверждения возврата — закрываем или подтверждаем
+            for confirm_txt in ("Вернуть старый дизайн", "Перейти", "Пропустить", "Да", "Хорошо"):
+                try:
+                    cbtn = page.get_by_role("button", name=re.compile(confirm_txt, re.IGNORECASE)).last
+                    if cbtn.is_visible(timeout=400):
+                        cbtn.click(force=True, timeout=2000)
+                        page.wait_for_timeout(1000)
+                        break
+                except Exception:
+                    pass
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _section_prefix(section_title: str) -> list[str]:
     """Возвращает XPath-префиксы заголовка секции (минуя левое меню навигации)."""
     return [
@@ -660,8 +729,6 @@ def _select_pvz_on_cdek(page: Page, pvz_code: str, pvz_address: str, log: Callab
         except Exception:
             return False
 
-    # Сначала ищем по адресу (если он есть — он точнее, чем короткий код типа TLT8),
-    # а если не сработало — по коду ПВЗ со строгой проверкой границ слова
     queries = []
     if short_addr:
         queries.append(short_addr)
@@ -889,7 +956,10 @@ def _download_waybill_from_order_list(page: Page, context, copies: int, log: Cal
 
 
 def _fill_phone_in_section(page: Page, section_title: str, phone: str) -> bool:
-    """Аккуратно заполняет телефон с учётом маски +7 в СДЭК."""
+    """
+    Аккуратно заполняет телефон с учётом маски +7 в СДЭК:
+    предварительно закрывает выпадающую подсказку автозаполнения ФИО и проверяет, что номер реально вписался.
+    """
     if not phone:
         return False
     digits = re.sub(r"\D", "", phone)
@@ -903,24 +973,35 @@ def _fill_phone_in_section(page: Page, section_title: str, phone: str) -> bool:
         formatted = phone
         short10 = phone
 
-    for pref in _section_prefix(section_title):
-        xp = f"xpath={pref}/following::*[contains(text(), 'Телефон')][1]/following::input[not(@type='hidden') and not(@disabled)][1]"
-        loc = page.locator(xp).first
-        try:
-            loc.scroll_into_view_if_needed(timeout=2000)
-            if not loc.is_visible(timeout=1500):
+    tail4 = digits[-4:] if len(digits) >= 4 else digits
+
+    for attempt in range(2):
+        _close_autocomplete(page)
+        for pref in _section_prefix(section_title):
+            xp = f"xpath={pref}/following::*[contains(text(), 'Телефон')][1]/following::input[not(@type='hidden') and not(@disabled)][1]"
+            loc = page.locator(xp).first
+            try:
+                loc.scroll_into_view_if_needed(timeout=2000)
+                if not loc.is_visible(timeout=1500):
+                    continue
+                if attempt == 0:
+                    loc.click(timeout=2000)
+                else:
+                    loc.evaluate("el => { el.focus(); el.click(); }")
+                page.wait_for_timeout(150)
+                loc.press("ControlOrMeta+A")
+                loc.press("Backspace")
+                current = (loc.input_value() or "").strip()
+                if current.startswith("+7"):
+                    loc.type(short10, delay=30)
+                else:
+                    loc.fill(formatted)
+                page.wait_for_timeout(200)
+                after_digits = re.sub(r"\D", "", loc.input_value() or "")
+                if not tail4 or after_digits.endswith(tail4):
+                    return True
+            except Exception:
                 continue
-            loc.click()
-            loc.press("ControlOrMeta+A")
-            loc.press("Backspace")
-            current = (loc.input_value() or "").strip()
-            if current.startswith("+7"):
-                loc.type(short10, delay=30)
-            else:
-                loc.fill(formatted)
-            return True
-        except Exception:
-            continue
     return False
 
 
@@ -1151,11 +1232,21 @@ def run_cdek_order(order: dict, log: Callable[[str], None]) -> None:
             if not _wait_for_cabinet_loaded(page, log, timeout_sec=180):
                 raise RuntimeError("Не удалось дождаться входа в личный кабинет СДЭК.")
 
-            # --- ШАГ 2: КЛИК «Новый заказ» ---
+            # --- ШАГ 2: КЛИК «Новый заказ» + автовозврат на старый дизайн ---
             log("3. Открываю «Новый заказ»...")
             opened_new_order = False
-            for _ in range(4):
+            for _ in range(5):
                 _dismiss_popups_once(page, log)
+                if _ensure_old_design(page, log):
+                    page.wait_for_timeout(1500)
+
+                try:
+                    if page.get_by_text("О заказе", exact=False).first.is_visible(timeout=500):
+                        opened_new_order = True
+                        break
+                except Exception:
+                    pass
+
                 clicked = False
                 for selector in (
                     "a:has-text('Новый заказ')",
@@ -1173,8 +1264,10 @@ def run_cdek_order(order: dict, log: Callable[[str], None]) -> None:
                         continue
 
                 if clicked:
+                    page.wait_for_timeout(1500)
+                    _ensure_old_design(page, log)
                     try:
-                        page.wait_for_selector("text=О заказе", timeout=8000)
+                        page.wait_for_selector("text=О заказе", timeout=6000)
                         opened_new_order = True
                         break
                     except Exception:
@@ -1182,6 +1275,7 @@ def run_cdek_order(order: dict, log: Callable[[str], None]) -> None:
                 page.wait_for_timeout(800)
 
             if not opened_new_order:
+                _ensure_old_design(page, log)
                 page.wait_for_selector("text=О заказе", timeout=25000)
 
             page.wait_for_timeout(1500)
@@ -1199,6 +1293,7 @@ def run_cdek_order(order: dict, log: Callable[[str], None]) -> None:
             # --- ШАГ 4: БЛОК «ОТПРАВИТЕЛЬ» ---
             log("5. Заполняю контактное лицо отправителя (Крылова)...")
             _fill_after_label(page, "ФИО", order.get("sender_fio", "Крылова Людмила Борисовна"), section_title="Отправитель")
+            _close_autocomplete(page)
             _fill_phone_in_section(page, "Отправитель", order.get("sender_phone", "+7 916 195 36 94"))
 
             # --- ШАГ 5: БЛОК «ПОЛУЧАТЕЛЬ» ---
@@ -1214,9 +1309,12 @@ def run_cdek_order(order: dict, log: Callable[[str], None]) -> None:
                 company_val = rec_company or rec_fio
                 fio_val = rec_fio or rec_company
                 _fill_after_label(page, "Наименование", company_val, section_title="Получатель")
+                _close_autocomplete(page)
                 _fill_after_label(page, "ФИО", fio_val, section_title="Получатель")
+                _close_autocomplete(page)
             else:
                 _fill_after_label(page, "ФИО", rec_fio or rec_company, section_title="Получатель")
+                _close_autocomplete(page)
 
             _fill_phone_in_section(page, "Получатель", order.get("recipient_phone", ""))
             if order.get("recipient_email"):
