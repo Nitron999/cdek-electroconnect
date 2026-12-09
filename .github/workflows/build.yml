@@ -34,7 +34,7 @@ jobs:
 
       - name: Собираем EXE через PyInstaller
         run: |
-          pyinstaller --noconfirm --onefile --windowed --name "CDEK_Electroconnect" --collect-all flet --collect-all playwright main.py
+          pyinstaller --noconfirm --onefile --windowed --name "CDEK_Electroconnect" --collect-all flet --collect-all playwright --collect-all ddddocr --collect-all onnxruntime main.py
 
       - name: Упаковываем релиз с SumatraPDF.exe
         shell: pwsh
