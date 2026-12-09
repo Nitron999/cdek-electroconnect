@@ -32,58 +32,66 @@ def _get_captcha_ocr(log: Callable[[str], None]):
         return None
 
 
-def _find_captcha_image(page: Page, captcha_input):
-    """Находит картинку с капчей (img/canvas) непосредственно над полем ввода капчи."""
-    direct_selectors = [
-        "img[src*='captcha' i]",
-        "img[alt*='captcha' i]",
-        "img[id*='captcha' i]",
-        "img[class*='captcha' i]",
-        "canvas[id*='captcha' i]",
-        "canvas[class*='captcha' i]",
-        "img[src^='data:image']",
-    ]
-    for sel in direct_selectors:
-        try:
-            loc = page.locator(sel).first
-            if loc.is_visible(timeout=300):
-                box = loc.bounding_box()
-                if box and box["width"] >= 60 and box["height"] >= 20:
-                    return loc
-        except Exception:
-            continue
-
-    # Резерв: берём ближайшую видимую картинку/canvas строго над полем «Введите текст с картинки»
+def _capture_captcha_png(page: Page, captcha_input, log: Callable[[str], None]) -> tuple[bytes | None, dict | None]:
+    """
+    Находит картинку капчи (svg, img, canvas) над полем ввода и снимает её в PNG.
+    Если тег скрыт — вырезает область прямо над полем «Введите текст с картинки».
+    """
     try:
         inp_box = captcha_input.bounding_box()
-        if inp_box:
-            for tag in ("img", "canvas"):
-                locs = page.locator(tag)
+    except Exception:
+        inp_box = None
+
+    if inp_box:
+        best_el = None
+        best_dist = 10**9
+        for tag in ("svg", "img", "canvas"):
+            locs = page.locator(tag)
+            try:
                 cnt = locs.count()
-                best_loc = None
-                best_dist = 10**9
-                for i in range(cnt):
-                    el = locs.nth(i)
-                    try:
-                        if not el.is_visible(timeout=150):
-                            continue
-                        b = el.bounding_box()
-                        if not b or b["width"] < 60 or b["height"] < 20 or b["height"] > 180:
-                            continue
-                        # Картинка должна быть выше поля ввода капчи
-                        if b["y"] + b["height"] <= inp_box["y"] + 25 and b["y"] >= inp_box["y"] - 220:
-                            dist = abs((inp_box["y"]) - (b["y"] + b["height"]))
+            except Exception:
+                cnt = 0
+            for i in range(cnt):
+                el = locs.nth(i)
+                try:
+                    if not el.is_visible(timeout=150):
+                        continue
+                    b = el.bounding_box()
+                    if not b:
+                        continue
+                    # Картинка капчи шире 55px (иконка обновления ~20-35px) и высотой 20..150px
+                    if b["width"] < 55 or b["width"] > 420 or b["height"] < 20 or b["height"] > 150:
+                        continue
+                    # Должна находиться над полем ввода капчи (в пределах 160px вверх)
+                    if b["y"] + b["height"] <= inp_box["y"] + 15 and b["y"] >= inp_box["y"] - 160:
+                        if b["x"] + b["width"] > inp_box["x"] and b["x"] < inp_box["x"] + inp_box["width"]:
+                            dist = abs(inp_box["y"] - (b["y"] + b["height"]))
                             if dist < best_dist:
                                 best_dist = dist
-                                best_loc = el
-                    except Exception:
-                        continue
-                if best_loc is not None:
-                    return best_loc
-    except Exception:
-        pass
+                                best_el = (el, b)
+                except Exception:
+                    continue
 
-    return None
+        if best_el is not None:
+            el, b = best_el
+            try:
+                return el.screenshot(type="png"), b
+            except Exception:
+                pass
+
+        # Резерв: вырезаем прямоугольник прямо над полем ввода капчи (исключая кнопку обновления справа)
+        try:
+            clip_x = max(0.0, inp_box["x"] + 12.0)
+            clip_y = max(0.0, inp_box["y"] - 86.0)
+            clip_w = max(100.0, inp_box["width"] - 68.0)
+            clip_h = 80.0
+            clip_box = {"x": clip_x, "y": clip_y, "width": clip_w, "height": clip_h}
+            png = page.screenshot(type="png", clip=clip_box)
+            return png, clip_box
+        except Exception as e:
+            log(f"-> Не удалось снять область капчи: {e}")
+
+    return None, None
 
 
 def _click_captcha_refresh(page: Page, img_box: dict | None) -> None:
@@ -1255,6 +1263,7 @@ def _perform_login(page: Page, login: str, password: str, log: Callable[[str], N
     """
     ocr = _get_captcha_ocr(log)
     max_attempts = 6
+    last_code = ""
 
     for attempt in range(1, max_attempts + 1):
         if _is_cabinet_loaded(page):
@@ -1314,7 +1323,7 @@ def _perform_login(page: Page, login: str, password: str, log: Callable[[str], N
                 return
             continue
 
-        # 6. Если есть капча — пробуем распознать автоматически
+        # 6. Если есть капча — снимаем её (svg/img/canvas или crop области) и распознаём
         if ocr is None:
             try:
                 captcha_loc.click(timeout=1500)
@@ -1323,34 +1332,31 @@ def _perform_login(page: Page, login: str, password: str, log: Callable[[str], N
             log("-> Модуль автокапчи недоступен — введи капчу вручную в браузере.")
             return
 
-        img_loc = _find_captcha_image(page, captcha_loc)
-        if img_loc is None:
-            log(f"-> Попытка {attempt}: картинка капчи не найдена, жду...")
+        img_bytes, img_box = _capture_captcha_png(page, captcha_loc, log)
+        if not img_bytes:
+            log(f"-> Попытка {attempt}: область капчи не найдена, жду...")
             page.wait_for_timeout(1000)
             continue
 
         try:
-            img_box = img_loc.bounding_box()
-            img_bytes = img_loc.screenshot(type="png")
             raw_code = str(ocr.classification(img_bytes) or "").strip()
             code = re.sub(r"[^a-zA-Z0-9]", "", raw_code)
         except Exception as e:
             log(f"-> Ошибка чтения капчи (попытка {attempt}): {e}")
             code = ""
-            img_box = None
 
-        if len(code) < 3:
-            log(f"-> Попытка {attempt}: неразборчивая капча («{raw_code}»), обновляю картинку...")
+        if len(code) < 3 or code == last_code:
+            log(f"-> Попытка {attempt}: обновляю капчу («{raw_code}»)...")
             _click_captcha_refresh(page, img_box)
             page.wait_for_timeout(1200)
             continue
 
+        last_code = code
         log(f"-> Автокапча (попытка {attempt}/{max_attempts}): распознано «{code}», вхожу...")
         _fill_locator(captcha_loc, code)
         page.wait_for_timeout(250)
         _click_login_submit(page)
 
-        # Ждём до 4 секунд, пустит ли в кабинет
         for _ in range(8):
             page.wait_for_timeout(500)
             if _is_cabinet_loaded(page):
