@@ -59,10 +59,8 @@ def _capture_captcha_png(page: Page, captcha_input, log: Callable[[str], None]) 
                     b = el.bounding_box()
                     if not b:
                         continue
-                    # Картинка капчи шире 55px (иконка обновления ~20-35px) и высотой 20..150px
                     if b["width"] < 55 or b["width"] > 420 or b["height"] < 20 or b["height"] > 150:
                         continue
-                    # Должна находиться над полем ввода капчи (в пределах 160px вверх)
                     if b["y"] + b["height"] <= inp_box["y"] + 15 and b["y"] >= inp_box["y"] - 160:
                         if b["x"] + b["width"] > inp_box["x"] and b["x"] < inp_box["x"] + inp_box["width"]:
                             dist = abs(inp_box["y"] - (b["y"] + b["height"]))
@@ -79,7 +77,6 @@ def _capture_captcha_png(page: Page, captcha_input, log: Callable[[str], None]) 
             except Exception:
                 pass
 
-        # Резерв: вырезаем прямоугольник прямо над полем ввода капчи (исключая кнопку обновления справа)
         try:
             clip_x = max(0.0, inp_box["x"] + 12.0)
             clip_y = max(0.0, inp_box["y"] - 86.0)
@@ -1269,7 +1266,6 @@ def _perform_login(page: Page, login: str, password: str, log: Callable[[str], N
         if _is_cabinet_loaded(page):
             return
 
-        # 1. Переключаем на вкладку «Email/Логин», если видна
         try:
             tab = page.get_by_text(re.compile(r"email\s*/\s*логин", re.IGNORECASE)).first
             if tab.is_visible(timeout=1500):
@@ -1280,7 +1276,6 @@ def _perform_login(page: Page, login: str, password: str, log: Callable[[str], N
         except Exception:
             pass
 
-        # 2. Заполняем логин (исключая поле капчи)
         login_selectors = [
             "input[name='username']",
             "input[name='login']",
@@ -1293,11 +1288,9 @@ def _perform_login(page: Page, login: str, password: str, log: Callable[[str], N
             if _fill_locator(page.locator(sel).first, login):
                 break
 
-        # 3. Заполняем пароль
         _fill_locator(page.locator("input[type='password'], input[name='password']").first, password)
         page.wait_for_timeout(250)
 
-        # 4. Ставим галочку «Запомнить меня»
         try:
             rem = page.locator("input[type='checkbox']").first
             if rem.is_visible(timeout=400) and not rem.is_checked():
@@ -1305,7 +1298,6 @@ def _perform_login(page: Page, login: str, password: str, log: Callable[[str], N
         except Exception:
             pass
 
-        # 5. Проверяем, есть ли текстовая капча «Введите текст с картинки»
         captcha_loc = page.locator(
             "input[placeholder*='картинк' i], input[placeholder*='код с' i], input[name*='captcha' i], input[id*='captcha' i]"
         ).first
@@ -1323,7 +1315,6 @@ def _perform_login(page: Page, login: str, password: str, log: Callable[[str], N
                 return
             continue
 
-        # 6. Если есть капча — снимаем её (svg/img/canvas или crop области) и распознаём
         if ocr is None:
             try:
                 captcha_loc.click(timeout=1500)
@@ -1369,8 +1360,42 @@ def _perform_login(page: Page, login: str, password: str, log: Callable[[str], N
     log("-> Автокапча исчерпала попытки — введи код с картинки вручную в браузере.")
 
 
-def _fill_city_field(page: Page, field_label: str, city_value: str, use_moscow_quicklink: bool = False) -> bool:
-    """Заполняет поле города отправителя или получателя и выбирает город из выпадающего списка."""
+def _extract_region_stems(city_value: str) -> list[str]:
+    """Из 'Радужный, Владимирская область' вытаскивает основу региона ['владимир'] для точного выбора из списка."""
+    parts = [p.strip() for p in (city_value or "").split(",") if p.strip()]
+    if len(parts) < 2:
+        return []
+    stop = {
+        "россия", "рф", "область", "обл", "край", "республика", "респ",
+        "городской", "округ", "г", "о", "го", "район", "р-н", "рн",
+        "административный", "автономный", "город", "поселок", "посёлок",
+        "рабочий", "рп", "дачный", "микрорайон", "мкр",
+    }
+    raw_region = " ".join(parts[1:]).lower().replace("ё", "е")
+    tokens = re.findall(r"[a-zа-я0-9]+", raw_region)
+    stems = []
+    for tok in tokens:
+        if tok in stop or len(tok) < 3:
+            continue
+        stem = re.sub(r"(ская|ский|ское|ской|ского|скому|ая|ый|ий|ое|ой|ие)$", "", tok)
+        if len(stem) < 4:
+            stem = tok[:5] if len(tok) > 5 else tok
+        if stem not in stems:
+            stems.append(stem)
+    return stems
+
+
+def _fill_city_field(
+    page: Page,
+    field_label: str,
+    city_value: str,
+    use_moscow_quicklink: bool = False,
+    log: Callable[[str], None] | None = None,
+) -> bool:
+    """
+    Заполняет поле города отправителя или получателя и выбирает из выпадающего списка
+    именно тот город, который совпадает с указанной областью/регионом (например, Радужный, Владимирская обл., а не ХМАО).
+    """
     if not city_value:
         return False
 
@@ -1393,14 +1418,156 @@ def _fill_city_field(page: Page, field_label: str, city_value: str, use_moscow_q
     inp = page.locator(
         f"xpath=//*[contains(text(), '{field_label}')]/following::input[not(@type='hidden') and not(@disabled)][1]"
     ).first
-    city_short = city_value.split(",")[0].strip()
-    if _fill_locator(inp, city_short):
-        page.wait_for_timeout(1400)
-        page.keyboard.press("ArrowDown")
-        page.keyboard.press("Enter")
+
+    parts = [p.strip() for p in city_value.split(",") if p.strip()]
+    city_short = parts[0] if parts else city_value.strip()
+    city_norm = re.sub(r"\s+", " ", city_short.lower().replace("ё", "е")).strip()
+    region_stems = _extract_region_stems(city_value)
+    region_raw = parts[1] if len(parts) > 1 else ""
+
+    def _scan_and_pick(require_region: bool) -> dict:
+        try:
+            box = inp.bounding_box()
+            if not box:
+                return {"clicked": False, "count": 0, "region_matched": False, "text": ""}
+            return page.evaluate(
+                """({ix, iy, iw, ih, cityNorm, regionStems, requireRegion}) => {
+                    const norm = (s) => (s || '').toLowerCase().replace(/ё/g, 'е').replace(/\\s+/g, ' ').trim();
+                    const isVis = (el) => {
+                        const s = window.getComputedStyle(el);
+                        if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity) === 0) return false;
+                        const r = el.getBoundingClientRect();
+                        return r.width >= 80 && r.height >= 16 && r.height <= 90;
+                    };
+
+                    const els = Array.from(document.querySelectorAll(
+                        'li, [role="option"], [class*="option" i], [class*="item" i], [class*="dropdown" i] div, [class*="list" i] div, [class*="menu" i] div, div, span'
+                    ));
+
+                    const candidates = [];
+                    for (const el of els) {
+                        if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || !isVis(el)) continue;
+                        if (el.children.length > 5) continue;
+                        const r = el.getBoundingClientRect();
+                        if (r.top < iy + ih - 10 || r.top > iy + ih + 460) continue;
+                        if (Math.abs(r.left - ix) > 220) continue;
+
+                        const raw = (el.innerText || el.textContent || '').trim();
+                        if (!raw || raw.length > 180 || raw.includes('\\n\\n')) continue;
+                        const txt = norm(raw);
+                        if (!txt.includes(cityNorm)) continue;
+
+                        // Пропускаем контейнер, если внутри него есть дочерний элемент с тем же текстом
+                        const childSame = Array.from(el.children).some(
+                            c => norm(c.innerText || c.textContent || '') === txt
+                        );
+                        if (childSame) continue;
+
+                        // В подсказке города СДЭК почти всегда есть запятая (напр. "Радужный, Владимирская обл.")
+                        const hasComma = txt.includes(',');
+                        let regHits = 0;
+                        for (const st of regionStems) {
+                            if (txt.includes(st)) regHits++;
+                        }
+
+                        let score = 0;
+                        if (txt.startsWith(cityNorm)) score += 30;
+                        if (hasComma) score += 20;
+                        if (regHits > 0) score += 100 * regHits;
+
+                        candidates.push({el, raw, score, regHits, top: r.top});
+                    }
+
+                    // Убираем дубликаты по тексту (оставляем самый глубокий/точный элемент)
+                    const byText = new Map();
+                    for (const c of candidates) {
+                        const prev = byText.get(c.raw);
+                        if (!prev || c.score > prev.score) byText.set(c.raw, c);
+                    }
+                    const uniq = Array.from(byText.values());
+                    if (uniq.length === 0) {
+                        return {clicked: false, count: 0, region_matched: false, text: ''};
+                    }
+
+                    uniq.sort((a, b) => (b.score - a.score) || (a.top - b.top));
+                    const best = uniq[0];
+
+                    if (requireRegion && regionStems.length > 0 && best.regHits === 0) {
+                        return {clicked: false, count: uniq.length, region_matched: false, text: best.raw};
+                    }
+
+                    best.el.scrollIntoView({block: 'center'});
+                    best.el.click();
+                    return {clicked: true, count: uniq.length, region_matched: best.regHits > 0, text: best.raw};
+                }""",
+                {
+                    "ix": box["x"],
+                    "iy": box["y"],
+                    "iw": box["width"],
+                    "ih": box["height"],
+                    "cityNorm": city_norm,
+                    "regionStems": region_stems,
+                    "requireRegion": require_region,
+                },
+            ) or {"clicked": False, "count": 0, "region_matched": False, "text": ""}
+        except Exception:
+            return {"clicked": False, "count": 0, "region_matched": False, "text": ""}
+
+    # Попытка 1: вводим название города и ищем в выпадающем списке точное совпадение по области
+    if not _fill_locator(inp, city_short):
+        return False
+    page.wait_for_timeout(1500)
+
+    if region_stems:
+        res1 = _scan_and_pick(require_region=True)
+        if res1.get("clicked"):
+            page.wait_for_timeout(700)
+            if log:
+                log(f"-> Выбран город: {res1.get('text')}")
+            return True
+
+        # Если список показал только один город — выбираем его сразу
+        if res1.get("count") == 1:
+            res_one = _scan_and_pick(require_region=False)
+            if res_one.get("clicked"):
+                page.wait_for_timeout(700)
+                if log:
+                    log(f"-> Выбран город: {res_one.get('text')}")
+                return True
+
+        # Попытка 2: вводим «Город, Область» (если нужный регион не влез в первые подсказки)
+        if region_raw:
+            combo = f"{city_short}, {region_raw}"
+            if _fill_locator(inp, combo):
+                page.wait_for_timeout(1500)
+                res2 = _scan_and_pick(require_region=True)
+                if res2.get("clicked"):
+                    page.wait_for_timeout(700)
+                    if log:
+                        log(f"-> Выбран город: {res2.get('text')}")
+                    return True
+                res2_any = _scan_and_pick(require_region=False)
+                if res2_any.get("clicked"):
+                    page.wait_for_timeout(700)
+                    if log:
+                        log(f"-> Выбран город: {res2_any.get('text')}")
+                    return True
+
+            # Возвращаем короткое название города, если СДЭК не понял формулировку области (напр. «г/о Люберцы»)
+            _fill_locator(inp, city_short)
+            page.wait_for_timeout(1400)
+
+    res_fallback = _scan_and_pick(require_region=False)
+    if res_fallback.get("clicked"):
         page.wait_for_timeout(700)
+        if log:
+            log(f"-> Выбран город: {res_fallback.get('text')}")
         return True
-    return False
+
+    page.keyboard.press("ArrowDown")
+    page.keyboard.press("Enter")
+    page.wait_for_timeout(700)
+    return True
 
 
 def run_cdek_order(order: dict, log: Callable[[str], None]) -> None:
@@ -1517,9 +1684,9 @@ def run_cdek_order(order: dict, log: Callable[[str], None]) -> None:
             _click_in_section(page, "О заказе", order.get("payer", "ПО ДОГОВОРУ"))
             page.wait_for_timeout(400)
 
-            _fill_city_field(page, "Город отправителя", "Москва", use_moscow_quicklink=True)
+            _fill_city_field(page, "Город отправителя", "Москва", use_moscow_quicklink=True, log=log)
             if order.get("city_to"):
-                _fill_city_field(page, "Город получателя", order["city_to"], use_moscow_quicklink=False)
+                _fill_city_field(page, "Город получателя", order["city_to"], use_moscow_quicklink=False, log=log)
 
             # --- ШАГ 4: БЛОК «ОТПРАВИТЕЛЬ» ---
             log("5. Заполняю контактное лицо отправителя (Крылова)...")
