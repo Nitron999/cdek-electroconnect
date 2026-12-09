@@ -4,10 +4,118 @@ import re
 import time
 from typing import Callable
 from playwright.sync_api import sync_playwright, Page
-from storage import DOWNLOADS_DIR, add_history_entry
+from storage import DOWNLOADS_DIR, add_history_entry, get_app_dir
 from printer import print_pdf_silent
 
 CDEK_URL = "https://lk.cdek.ru/"
+PROFILE_DIR = os.path.join(get_app_dir(), "cdek_profile")
+_OCR_INSTANCE = None
+
+
+def _get_captcha_ocr(log: Callable[[str], None]):
+    """Лениво инициализирует локальную нейросеть ddddocr для распознавания капчи."""
+    global _OCR_INSTANCE
+    if _OCR_INSTANCE is not None:
+        return _OCR_INSTANCE
+    try:
+        from PIL import Image
+        if not hasattr(Image, "ANTIALIAS"):
+            Image.ANTIALIAS = Image.Resampling.LANCZOS
+    except Exception:
+        pass
+    try:
+        import ddddocr
+        _OCR_INSTANCE = ddddocr.DdddOcr(show_ad=False)
+        return _OCR_INSTANCE
+    except Exception as e:
+        log(f"[ВНИМАНИЕ] Не удалось загрузить автокапчу ddddocr: {e}")
+        return None
+
+
+def _find_captcha_image(page: Page, captcha_input):
+    """Находит картинку с капчей (img/canvas) непосредственно над полем ввода капчи."""
+    direct_selectors = [
+        "img[src*='captcha' i]",
+        "img[alt*='captcha' i]",
+        "img[id*='captcha' i]",
+        "img[class*='captcha' i]",
+        "canvas[id*='captcha' i]",
+        "canvas[class*='captcha' i]",
+        "img[src^='data:image']",
+    ]
+    for sel in direct_selectors:
+        try:
+            loc = page.locator(sel).first
+            if loc.is_visible(timeout=300):
+                box = loc.bounding_box()
+                if box and box["width"] >= 60 and box["height"] >= 20:
+                    return loc
+        except Exception:
+            continue
+
+    # Резерв: берём ближайшую видимую картинку/canvas строго над полем «Введите текст с картинки»
+    try:
+        inp_box = captcha_input.bounding_box()
+        if inp_box:
+            for tag in ("img", "canvas"):
+                locs = page.locator(tag)
+                cnt = locs.count()
+                best_loc = None
+                best_dist = 10**9
+                for i in range(cnt):
+                    el = locs.nth(i)
+                    try:
+                        if not el.is_visible(timeout=150):
+                            continue
+                        b = el.bounding_box()
+                        if not b or b["width"] < 60 or b["height"] < 20 or b["height"] > 180:
+                            continue
+                        # Картинка должна быть выше поля ввода капчи
+                        if b["y"] + b["height"] <= inp_box["y"] + 25 and b["y"] >= inp_box["y"] - 220:
+                            dist = abs((inp_box["y"]) - (b["y"] + b["height"]))
+                            if dist < best_dist:
+                                best_dist = dist
+                                best_loc = el
+                    except Exception:
+                        continue
+                if best_loc is not None:
+                    return best_loc
+    except Exception:
+        pass
+
+    return None
+
+
+def _click_captcha_refresh(page: Page, img_box: dict | None) -> None:
+    """Нажимает кнопку обновления капчи (стрелка ↻ справа от картинки)."""
+    if not img_box:
+        return
+    try:
+        page.evaluate(
+            """({rx, cy}) => {
+                const btns = Array.from(document.querySelectorAll('button, [role="button"], a, svg, div'));
+                let best = null;
+                let bestDist = 1e9;
+                for (const el of btns) {
+                    if (el.offsetParent === null) continue;
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 12 || r.width > 65 || r.height < 12 || r.height > 65) continue;
+                    const cx = r.left + r.width / 2;
+                    const ey = r.top + r.height / 2;
+                    if (cx > rx - 10 && cx < rx + 180 && Math.abs(ey - cy) < 45) {
+                        const d = Math.hypot(cx - rx, ey - cy);
+                        if (d < bestDist) {
+                            bestDist = d;
+                            best = el;
+                        }
+                    }
+                }
+                if (best) best.click();
+            }""",
+            {"rx": img_box["x"] + img_box["width"], "cy": img_box["y"] + img_box["height"] / 2},
+        )
+    except Exception:
+        pass
 
 
 def _resolve_pickup_slot(
@@ -121,7 +229,6 @@ def _ensure_old_design(page: Page, log: Callable[[str], None]) -> bool:
 
         if clicked:
             page.wait_for_timeout(1500)
-            # Если вылезло окно опроса/подтверждения возврата — закрываем или подтверждаем
             for confirm_txt in ("Вернуть старый дизайн", "Перейти", "Пропустить", "Да", "Хорошо"):
                 try:
                     cbtn = page.get_by_role("button", name=re.compile(confirm_txt, re.IGNORECASE)).last
@@ -1089,38 +1196,171 @@ def _dismiss_popups_once(page: Page, log: Callable[[str], None]) -> bool:
     return False
 
 
-def _wait_for_cabinet_loaded(page: Page, log: Callable[[str], None], timeout_sec: int = 180) -> bool:
-    """Ждёт входа в личный кабинет по URL или содержимому и сразу закрывает модалку 'ХОРОШО'."""
-    deadline = time.time() + timeout_sec
-    while time.time() < deadline:
-        url = (page.url or "").lower()
-        if "order-history" in url or (
-            "lk.cdek.ru" in url
-            and "login" not in url
-            and "auth" not in url
-            and url.rstrip("/") != "https://lk.cdek.ru"
-        ):
-            _dismiss_popups_once(page, log)
-            return True
-
-        if _dismiss_popups_once(page, log):
-            return True
-
-        try:
-            has_menu = page.evaluate(
+def _is_cabinet_loaded(page: Page) -> bool:
+    """Проверяет, что мы уже внутри личного кабинета СДЭК (не на странице авторизации/SSO)."""
+    url = (page.url or "").lower()
+    if any(tok in url for tok in ("openid-connect", "keycloak", "/auth", "login", "sso")):
+        return False
+    if "order-history" in url or (
+        "lk.cdek.ru" in url and url.rstrip("/") != "https://lk.cdek.ru"
+    ):
+        return True
+    try:
+        return bool(
+            page.evaluate(
                 """() => {
                     const t = (document.body && document.body.innerText) || '';
                     return t.includes('Список заказов') || t.includes('Новый заказ');
                 }"""
             )
-            if has_menu:
-                _dismiss_popups_once(page, log)
+        )
+    except Exception:
+        return False
+
+
+def _wait_for_cabinet_loaded(page: Page, log: Callable[[str], None], timeout_sec: int = 180) -> bool:
+    """Ждёт входа в личный кабинет по URL или содержимому и сразу закрывает модалку 'ХОРОШО'."""
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        if _is_cabinet_loaded(page):
+            _dismiss_popups_once(page, log)
+            return True
+
+        if _dismiss_popups_once(page, log):
+            if _is_cabinet_loaded(page):
                 return True
-        except Exception:
-            pass
 
         page.wait_for_timeout(500)
     return False
+
+
+def _click_login_submit(page: Page) -> None:
+    """Нажимает кнопку «Войти» на форме авторизации."""
+    for pattern in (r"^\s*войти\s*$", r"войти"):
+        try:
+            btn = page.get_by_role("button", name=re.compile(pattern, re.IGNORECASE)).first
+            if btn.is_visible(timeout=800):
+                btn.click(force=True, timeout=3000)
+                return
+        except Exception:
+            pass
+    if not _safe_click_text(page, "Войти", timeout=2000, exact=False):
+        page.keyboard.press("Enter")
+
+
+def _perform_login(page: Page, login: str, password: str, log: Callable[[str], None]) -> None:
+    """
+    Переключает новую форму входа СДЭК на вкладку «Email/Логин»,
+    вводит логин/пароль и АВТОМАТИЧЕСКИ распознаёт и вводит капчу с картинки (до 6 попыток).
+    """
+    ocr = _get_captcha_ocr(log)
+    max_attempts = 6
+
+    for attempt in range(1, max_attempts + 1):
+        if _is_cabinet_loaded(page):
+            return
+
+        # 1. Переключаем на вкладку «Email/Логин», если видна
+        try:
+            tab = page.get_by_text(re.compile(r"email\s*/\s*логин", re.IGNORECASE)).first
+            if tab.is_visible(timeout=1500):
+                if attempt == 1:
+                    log("-> Переключаю вход на вкладку «Email/Логин»...")
+                tab.click(force=True, timeout=3000)
+                page.wait_for_timeout(600)
+        except Exception:
+            pass
+
+        # 2. Заполняем логин (исключая поле капчи)
+        login_selectors = [
+            "input[name='username']",
+            "input[name='login']",
+            "input[type='email']",
+            "input[placeholder*='Email' i]",
+            "input[placeholder*='Логин' i]",
+            "input[type='text']:not([placeholder*='картинк' i]):not([name*='captcha' i])",
+        ]
+        for sel in login_selectors:
+            if _fill_locator(page.locator(sel).first, login):
+                break
+
+        # 3. Заполняем пароль
+        _fill_locator(page.locator("input[type='password'], input[name='password']").first, password)
+        page.wait_for_timeout(250)
+
+        # 4. Ставим галочку «Запомнить меня»
+        try:
+            rem = page.locator("input[type='checkbox']").first
+            if rem.is_visible(timeout=400) and not rem.is_checked():
+                rem.check(force=True)
+        except Exception:
+            pass
+
+        # 5. Проверяем, есть ли текстовая капча «Введите текст с картинки»
+        captcha_loc = page.locator(
+            "input[placeholder*='картинк' i], input[placeholder*='код с' i], input[name*='captcha' i], input[id*='captcha' i]"
+        ).first
+        has_captcha = False
+        try:
+            has_captcha = captcha_loc.is_visible(timeout=800)
+        except Exception:
+            has_captcha = False
+
+        if not has_captcha:
+            log("-> Капчи нет, нажимаю «Войти»...")
+            _click_login_submit(page)
+            page.wait_for_timeout(2500)
+            if _is_cabinet_loaded(page):
+                return
+            continue
+
+        # 6. Если есть капча — пробуем распознать автоматически
+        if ocr is None:
+            try:
+                captcha_loc.click(timeout=1500)
+            except Exception:
+                pass
+            log("-> Модуль автокапчи недоступен — введи капчу вручную в браузере.")
+            return
+
+        img_loc = _find_captcha_image(page, captcha_loc)
+        if img_loc is None:
+            log(f"-> Попытка {attempt}: картинка капчи не найдена, жду...")
+            page.wait_for_timeout(1000)
+            continue
+
+        try:
+            img_box = img_loc.bounding_box()
+            img_bytes = img_loc.screenshot(type="png")
+            raw_code = str(ocr.classification(img_bytes) or "").strip()
+            code = re.sub(r"[^a-zA-Z0-9]", "", raw_code)
+        except Exception as e:
+            log(f"-> Ошибка чтения капчи (попытка {attempt}): {e}")
+            code = ""
+            img_box = None
+
+        if len(code) < 3:
+            log(f"-> Попытка {attempt}: неразборчивая капча («{raw_code}»), обновляю картинку...")
+            _click_captcha_refresh(page, img_box)
+            page.wait_for_timeout(1200)
+            continue
+
+        log(f"-> Автокапча (попытка {attempt}/{max_attempts}): распознано «{code}», вхожу...")
+        _fill_locator(captcha_loc, code)
+        page.wait_for_timeout(250)
+        _click_login_submit(page)
+
+        # Ждём до 4 секунд, пустит ли в кабинет
+        for _ in range(8):
+            page.wait_for_timeout(500)
+            if _is_cabinet_loaded(page):
+                log("-> Капча пройдена автоматически!")
+                return
+
+        log(f"-> Попытка {attempt} не подошла, пробую следующую капчу...")
+        page.wait_for_timeout(800)
+
+    log("-> Автокапча исчерпала попытки — введи код с картинки вручную в браузере.")
 
 
 def _fill_city_field(page: Page, field_label: str, city_value: str, use_moscow_quicklink: bool = False) -> bool:
@@ -1169,29 +1409,21 @@ def run_cdek_order(order: dict, log: Callable[[str], None]) -> None:
         log,
     )
 
+    os.makedirs(PROFILE_DIR, exist_ok=True)
+
     with sync_playwright() as p:
-        log("1. Запускаю браузер (геолокация отключена)...")
+        log("1. Запускаю браузер (сохранение сессии включено, геолокация отключена)...")
         launch_args = [
             "--disable-blink-features=AutomationControlled",
             "--disable-infobars",
             "--no-sandbox",
             "--deny-permission-prompts",
         ]
-        try:
-            browser = p.chromium.launch(
-                channel="chrome",
-                headless=False,
-                slow_mo=80,
-                args=launch_args,
-            )
-        except Exception:
-            browser = p.chromium.launch(
-                headless=False,
-                slow_mo=80,
-                args=launch_args,
-            )
-
-        context = browser.new_context(
+        ctx_kwargs = dict(
+            user_data_dir=PROFILE_DIR,
+            headless=False,
+            slow_mo=80,
+            args=launch_args,
             viewport={"width": 1366, "height": 860},
             accept_downloads=True,
             permissions=[],
@@ -1201,36 +1433,29 @@ def run_cdek_order(order: dict, log: Callable[[str], None]) -> None:
                 "Chrome/124.0.0.0 Safari/537.36"
             ),
         )
+        try:
+            context = p.chromium.launch_persistent_context(channel="chrome", **ctx_kwargs)
+        except Exception:
+            context = p.chromium.launch_persistent_context(**ctx_kwargs)
+
         context.add_init_script(
             "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
         )
-        page = context.new_page()
+        page = context.pages[0] if context.pages else context.new_page()
 
         try:
-            # --- ШАГ 1: ВХОД ---
-            log("2. Открываю lk.cdek.ru и ввожу логин/пароль...")
+            # --- ШАГ 1: ВХОД (автопропуск по сессии или автокапча) ---
+            log("2. Открываю lk.cdek.ru...")
             page.goto(CDEK_URL, wait_until="domcontentloaded", timeout=60000)
-            page.wait_for_timeout(1500)
+            page.wait_for_timeout(2000)
 
-            _fill_locator(page.locator("input[type='text'], input[name='login'], input[name='username']").first, login)
-            _fill_locator(page.locator("input[type='password'], input[name='password']").first, password)
-            page.wait_for_timeout(400)
-
-            log("-> Нажимаю зелёную кнопку «ВОЙТИ»...")
-            clicked_login = False
-            try:
-                page.get_by_role("button", name="ВОЙТИ", exact=True).click(timeout=3000)
-                clicked_login = True
-            except Exception:
-                pass
-            if not clicked_login:
-                clicked_login = _safe_click_text(page, "ВОЙТИ", timeout=2500, exact=True)
-            if not clicked_login:
-                page.keyboard.press("Enter")
-
-            log("-> Жду загрузку кабинета (если есть капча — реши её в браузере)...")
-            if not _wait_for_cabinet_loaded(page, log, timeout_sec=180):
-                raise RuntimeError("Не удалось дождаться входа в личный кабинет СДЭК.")
+            if _is_cabinet_loaded(page):
+                log("-> Сессия активна — вход выполнен автоматически без капчи!")
+                _dismiss_popups_once(page, log)
+            else:
+                _perform_login(page, login, password, log)
+                if not _wait_for_cabinet_loaded(page, log, timeout_sec=180):
+                    raise RuntimeError("Не удалось дождаться входа в личный кабинет СДЭК.")
 
             # --- ШАГ 2: КЛИК «Новый заказ» + автовозврат на старый дизайн ---
             log("3. Открываю «Новый заказ»...")
@@ -1417,4 +1642,4 @@ def run_cdek_order(order: dict, log: Callable[[str], None]) -> None:
             log("ГОТОВО! Заказ оформлен и отправлен на печать.")
             page.wait_for_timeout(3000)
         finally:
-            browser.close()
+            context.close()
