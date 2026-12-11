@@ -330,6 +330,7 @@ def main(page: ft.Page):
 
     loaded_pvz: list[dict] = []
     pvz_load_seq = 0
+    last_fetched_city = ""
     today = datetime.date.today()
     tomorrow = today + datetime.timedelta(days=1)
 
@@ -588,9 +589,9 @@ def main(page: ft.Page):
         accent_key="ship",
         expand=True,
     )
-    dd_pvz_type_filter = styled_dd("Тип пункта", "Пункт выдачи", ["Все", "Пункт выдачи", "Постамат"], accent_key="ship", width=170)
+    dd_pvz_type_filter = styled_dd("Тип пункта", "Все", ["Все", "Пункт выдачи", "Постамат"], accent_key="ship", width=170)
     pvz_status_text = ft.Text(
-        "При выборе клиента из базы ПВЗ города подгружаются автоматически.",
+        "При выборе клиента или вводе города ПВЗ и постаматы подгружаются автоматически.",
         size=12,
         color=th()["text_secondary"],
         weight=_w_sub(th()),
@@ -598,7 +599,7 @@ def main(page: ft.Page):
     themed_secondary_texts.append(pvz_status_text)
     pvz_list_view = ft.ListView(height=175, spacing=4)
 
-    # --- 6. КОММЕНТАРИЙ К ЗАКАЗУ ---
+    # --- 6. КОММЕНТАРИЙ К ЗАКАЗЕ ---
     tf_order_comment = styled_tf(
         "Комментарий к заказу",
         "УПД",
@@ -633,21 +634,83 @@ def main(page: ft.Page):
         tf_time_to.value = t2
         page.update()
 
-    # --- ЛОГИКА ЗАГРУЗКИ, АВТОПОДБОРА И ВЫБОРА ПВЗ ---
-    STOP_WORDS = {"ул", "улица", "д", "дом", "пр", "проспект", "пр-т", "мкр", "корп", "к", "пом", "оф", "стр", "с"}
+    # --- ЛОГИКА ЗАГРУЗКИ, АВТОПОДБОРА (ПВЗ + ПОСТАМАТ) И УМНОГО ПОИСКА ---
+    STOP_WORDS = {
+        "ул", "улица", "д", "дом", "пр", "проспект", "пр-т", "т", "прт",
+        "б", "р", "бр", "бульвар", "ш", "шоссе", "пер", "переулок", "пл", "площадь",
+        "наб", "набережная", "проезд", "прд", "мкр", "мкрн", "микрорайон",
+        "корп", "корпус", "к", "пом", "помещение", "оф", "офис", "стр", "строение",
+        "с", "лит", "литера", "под", "подъезд", "кв", "этаж", "тц", "бц", "вл",
+    }
 
     def _norm_search_text(text: str) -> str:
         return re.sub(r"[^a-zа-я0-9]+", " ", (text or "").lower().replace("ё", "е")).strip()
 
+    def _stem_token(tok: str) -> str:
+        """Срезает русские окончания (Комсомольская <-> Комсомольский), не трогая числа и коды."""
+        if len(tok) < 5 or re.search(r"\d", tok) or not re.fullmatch(r"[а-я]+", tok):
+            return tok
+        stem = re.sub(
+            r"(ского|скому|скими|ских|ская|ский|ское|ской|скую|ские|"
+            r"ого|ему|ому|ыми|ими|ая|яя|ый|ий|ой|ое|ее|ую|юю|ые|ие|ых|их|ам|ям|ах|ях|ов|ев)$",
+            "",
+            tok,
+        )
+        return stem if len(stem) >= 4 else tok
+
     def _extract_tokens(text: str) -> list[str]:
-        return [tok for tok in _norm_search_text(text).split() if tok not in STOP_WORDS]
+        raw_tokens = _norm_search_text(text).split()
+        out = []
+        for tok in raw_tokens:
+            if tok in STOP_WORDS:
+                continue
+            if len(tok) == 1 and not tok.isdigit():
+                continue
+            out.append(tok)
+        return out
+
+    def _token_matches_words(tok: str, hay_words: list[str], hay_full: str) -> bool:
+        """
+        Умное совпадение токена:
+        - числа (номер дома) совпадают точно или с буквой/корпусом (24 -> 24, 24а, 24к1), но НЕ '1' внутри '165';
+        - числа от 3 цифр также находят код ПВЗ по цифровому хвосту (1347 -> MSK1347);
+        - коды ПВЗ (латиница+цифры) проверяются с начала слова;
+        - слова сравниваются и напрямую, и по основе (Комсомольская -> Комсомольский).
+        """
+        if tok.isdigit():
+            for w in hay_words:
+                if w == tok:
+                    return True
+                if w.startswith(tok) and len(w) > len(tok) and not w[len(tok)].isdigit():
+                    return True
+                if len(tok) >= 3 and re.fullmatch(r"[a-z]+" + tok, w):
+                    return True
+            return False
+
+        if re.fullmatch(r"[a-z]+\d+", tok):
+            for w in hay_words:
+                if w == tok or w.startswith(tok):
+                    return True
+            return False
+
+        stem = _stem_token(tok)
+        for w in hay_words:
+            if tok in w or w.startswith(stem):
+                return True
+        return stem in hay_full
 
     def _find_best_pvz(items: list[dict], target_code: str, target_addr: str) -> dict | None:
-        pvz_only = [it for it in items if it.get("type") != "Постамат"] or items
+        """
+        Автоматически определяет нужный пункт среди ВСЕХ типов (и Пункт выдачи, и Постамат):
+        1) точный код (например MSK1347 или TLT8) имеет абсолютный приоритет;
+        2) поиск по адресу требует совпадения улицы (иначе чужой адрес по одной цифре не подставится).
+        """
+        if not items:
+            return None
 
         code_low = (target_code or "").strip().lower()
         if code_low:
-            for it in pvz_only:
+            for it in items:
                 if (it.get("code") or "").strip().lower() == code_low:
                     return it
 
@@ -655,38 +718,60 @@ def main(page: ft.Page):
         if not tokens:
             return None
 
+        word_tokens = [t for t in tokens if not t.isdigit()]
+        num_tokens = [t for t in tokens if t.isdigit()]
+        want_postamat = "постамат" in (target_addr or "").lower()
+
         best_item = None
-        best_score = 0
-        for it in pvz_only:
+        best_score = -1
+
+        for it in items:
             hay = _norm_search_text(f"{it.get('code', '')} {it.get('address', '')}")
-            if all(tok in hay for tok in tokens):
-                return it
-            hits = sum(1 for tok in tokens if tok in hay)
-            if hits > best_score:
-                best_score = hits
+            hay_words = hay.split()
+
+            word_hits = sum(1 for t in word_tokens if _token_matches_words(t, hay_words, hay))
+            num_hits = sum(1 for t in num_tokens if _token_matches_words(t, hay_words, hay))
+
+            if word_tokens and word_hits == 0:
+                continue
+
+            total_hits = word_hits + num_hits
+            min_needed = len(tokens) if len(tokens) <= 2 else max(2, len(tokens) - 1)
+            if total_hits < min_needed:
+                continue
+
+            score = word_hits * 100 + num_hits * 40
+            if total_hits == len(tokens):
+                score += 50
+
+            is_postamat = it.get("type") == "Постамат"
+            if want_postamat and is_postamat:
+                score += 10
+            elif not want_postamat and not is_postamat:
+                score += 5
+
+            if score > best_score:
+                best_score = score
                 best_item = it
 
-        if best_item and best_score >= max(1, len(tokens) - 1):
-            return best_item
-        return None
+        return best_item
 
     def select_pvz(item: dict):
         tf_pvz_code.value = item.get("code", "")
         tf_pvz_address.value = item.get("address", "")
         dd_delivery_to.value = "В ПВЗ"
-        add_log(f"Выбран ПВЗ: {item.get('code')} — {item.get('address')}")
+        add_log(f"Выбран {item.get('type', 'ПВЗ')}: {item.get('code')} — {item.get('address')}")
         render_pvz_list()
 
     def render_pvz_list(_=None):
         t = th()
         raw_query = (tf_pvz_search.value or "").strip().lower()
         tokens = _extract_tokens(raw_query)
-        t_filter = dd_pvz_type_filter.value
+        t_filter = dd_pvz_type_filter.value or "Все"
         selected_code = (tf_pvz_code.value or "").strip().lower()
         pvz_list_view.controls.clear()
 
-        # Если в фильтре введён точный код ПВЗ (например TLT8) — показываем ТОЛЬКО этот пункт,
-        # чтобы не вываливались TLT81, TLT87 и т.д.
+        # Если в фильтре введён точный код ПВЗ (например TLT8 или MSK1347) — показываем ТОЛЬКО этот пункт
         exact_code_matches = [
             it
             for it in loaded_pvz
@@ -694,18 +779,29 @@ def main(page: ft.Page):
             and (t_filter == "Все" or it.get("type") == t_filter)
             and (it.get("code") or "").strip().lower() == raw_query
         ]
-        source_items = exact_code_matches if exact_code_matches else loaded_pvz
 
-        matched_count = 0
-        for item in source_items:
-            if t_filter != "Все" and item.get("type") != t_filter:
-                continue
-            if not exact_code_matches:
-                haystack = _norm_search_text(f"{item.get('code', '')} {item.get('address', '')} {item.get('city', '')}")
-                if tokens and not all(tok in haystack for tok in tokens):
+        matched_items: list[dict] = []
+        if exact_code_matches:
+            matched_items = exact_code_matches
+        else:
+            for item in loaded_pvz:
+                if t_filter != "Все" and item.get("type") != t_filter:
                     continue
+                if tokens:
+                    haystack = _norm_search_text(f"{item.get('code', '')} {item.get('address', '')} {item.get('city', '')}")
+                    hay_words = haystack.split()
+                    if not all(_token_matches_words(tok, hay_words, haystack) for tok in tokens):
+                        continue
+                matched_items.append(item)
 
-            matched_count += 1
+        # Выбранный пункт всегда поднимаем в самый верх списка
+        if selected_code and len(matched_items) > 1:
+            matched_items.sort(key=lambda it: 0 if (it.get("code") or "").strip().lower() == selected_code else 1)
+
+        matched_count = len(matched_items)
+        max_render = 60
+
+        for item in matched_items[:max_render]:
             is_postamat = item.get("type") == "Постамат"
             badge_color = t["accents"]["order"] if is_postamat else t["accents"]["ship"]
             is_selected = bool(selected_code and (item.get("code") or "").strip().lower() == selected_code)
@@ -779,12 +875,24 @@ def main(page: ft.Page):
                 )
             )
 
-        if loaded_pvz and matched_count == 0:
+        if matched_count > max_render:
+            pvz_list_view.controls.append(
+                ft.Container(
+                    padding=8,
+                    content=ft.Text(
+                        f"Показаны первые {max_render} из {matched_count} пунктов — уточни улицу, дом или код ПВЗ в фильтре.",
+                        size=12,
+                        weight=_w_sub(t),
+                        color=t["text_secondary"],
+                    ),
+                )
+            )
+        elif loaded_pvz and matched_count == 0:
             pvz_list_view.controls.append(
                 ft.Container(
                     padding=10,
                     content=ft.Text(
-                        "По фильтру ничего не найдено — нажми × в строке фильтра, чтобы показать все пункты города.",
+                        "По фильтру ничего не найдено — нажми × в строке фильтра или выбери «Все» в типе пункта.",
                         size=12,
                         weight=_w_sub(t),
                         color=t["accents"]["recip"],
@@ -805,7 +913,7 @@ def main(page: ft.Page):
     )
 
     def start_pvz_fetch(city: str, target_code: str = "", target_addr: str = "", auto_select: bool = False):
-        nonlocal pvz_load_seq
+        nonlocal pvz_load_seq, last_fetched_city
         pvz_load_seq += 1
         my_seq = pvz_load_seq
 
@@ -813,8 +921,9 @@ def main(page: ft.Page):
         if not city_clean:
             return
 
+        last_fetched_city = city_clean.lower()
         btn_load_pvz.disabled = True
-        pvz_status_text.value = f"Загружаю пункты выдачи для «{city_clean}»..."
+        pvz_status_text.value = f"Загружаю ПВЗ и постаматы для «{city_clean}»..."
         page.update()
 
         def worker():
@@ -831,11 +940,14 @@ def main(page: ft.Page):
                     tf_pvz_code.value = best.get("code", "")
                     tf_pvz_address.value = best.get("address", "")
                     tf_pvz_search.value = best.get("code", "") or best.get("address", "")
+                    dd_pvz_type_filter.value = "Все"
                     dd_delivery_to.value = "В ПВЗ"
-                    pvz_status_text.value = f"{msg} • Автовыбран: {best.get('code')} ({best.get('address')})"
+                    pvz_type_label = best.get("type") or "ПВЗ"
+                    pvz_status_text.value = f"{msg} • Автовыбран {pvz_type_label}: {best.get('code')} ({best.get('address')})"
                 else:
                     tf_pvz_search.value = ""
-                    pvz_status_text.value = f"{msg} • Точный ПВЗ не совпал, выбери из списка."
+                    dd_pvz_type_filter.value = "Все"
+                    pvz_status_text.value = f"{msg} • Точный пункт не совпал, выбери из списка."
             else:
                 pvz_status_text.value = msg
 
@@ -845,9 +957,29 @@ def main(page: ft.Page):
 
     def on_load_pvz_click(_):
         tf_pvz_search.value = ""
-        dd_pvz_type_filter.value = "Пункт выдачи"
-        start_pvz_fetch(tf_city_to.value, auto_select=False)
+        dd_pvz_type_filter.value = "Все"
+        start_pvz_fetch(
+            tf_city_to.value,
+            target_code=tf_pvz_code.value,
+            target_addr=tf_pvz_address.value,
+            auto_select=bool((tf_pvz_code.value or "").strip() or (tf_pvz_address.value or "").strip()),
+        )
 
+    def on_city_to_commit(_):
+        city_clean = (tf_city_to.value or "").strip()
+        if not city_clean or city_clean.lower() == last_fetched_city:
+            return
+        tf_pvz_search.value = ""
+        dd_pvz_type_filter.value = "Все"
+        start_pvz_fetch(
+            city_clean,
+            target_code=tf_pvz_code.value,
+            target_addr=tf_pvz_address.value,
+            auto_select=bool((tf_pvz_code.value or "").strip() or (tf_pvz_address.value or "").strip()),
+        )
+
+    tf_city_to.on_submit = on_city_to_commit
+    tf_city_to.on_blur = on_city_to_commit
     btn_load_pvz.on_click = on_load_pvz_click
     tf_pvz_search.on_change = render_pvz_list
     dd_pvz_type_filter.on_change = render_pvz_list
@@ -862,7 +994,7 @@ def main(page: ft.Page):
     recipients_list = ft.ListView(expand=True, spacing=7)
 
     def apply_recipient(item: dict):
-        nonlocal loaded_pvz
+        nonlocal loaded_pvz, last_fetched_city
         norm = _normalize_recipient(item)
         dd_rec_type.value = norm.get("recipient_type", "ФИЗ. ЛИЦО")
         tf_rec_company.value = norm.get("company", "")
@@ -885,10 +1017,11 @@ def main(page: ft.Page):
             tf_time_to.value = norm["time_to"]
 
         tf_pvz_search.value = ""
-        dd_pvz_type_filter.value = "Пункт выдачи"
+        dd_pvz_type_filter.value = "Все"
         loaded_pvz = []
+        last_fetched_city = ""
         pvz_list_view.controls.clear()
-        add_log(f"Загружен получатель: {norm.get('name')} — подтягиваю ПВЗ...")
+        add_log(f"Загружен получатель: {norm.get('name')} — подтягиваю ПВЗ и постаматы...")
         page.update()
 
         if norm.get("city_to"):
@@ -1133,7 +1266,7 @@ def main(page: ft.Page):
             add_log(f"Сохранено в справочник: {new_item['name']}")
 
     def clear_recipient_fields(_):
-        nonlocal loaded_pvz
+        nonlocal loaded_pvz, last_fetched_city
         tf_rec_company.value = ""
         tf_rec_fio.value = ""
         tf_rec_phone.value = ""
@@ -1142,7 +1275,9 @@ def main(page: ft.Page):
         tf_pvz_code.value = ""
         tf_pvz_address.value = ""
         tf_pvz_search.value = ""
+        dd_pvz_type_filter.value = "Все"
         loaded_pvz = []
+        last_fetched_city = ""
         pvz_list_view.controls.clear()
         add_log("Поля получателя очищены — можно вводить нового клиента.")
         page.update()
@@ -1373,7 +1508,7 @@ def main(page: ft.Page):
     )
 
     pvz_section_label = ft.Text(
-        "Доставить в ПВЗ",
+        "Доставить в ПВЗ / Постамат",
         size=13,
         weight=ft.FontWeight.BOLD,
         color=th()["accents"]["ship"],
