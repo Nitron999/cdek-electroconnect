@@ -17,7 +17,8 @@ THEMES = {
         "page_bg": "#0b0f19",
         "sidebar_bg": "#111827",
         "card_bg": "#151d2e",
-        "recip_card_bg": "#1f1a14",
+        "recip_card_bg": "#2a121b",
+        "recip_input_bg": "#1b0c12",
         "subcard_bg": "#101725",
         "input_bg": "#0b101b",
         "item_bg": "#161f30",
@@ -33,10 +34,10 @@ THEMES = {
         "accents": {
             "order": "#38bdf8",
             "sender": "#60a5fa",
-            "recip": "#ff9f1c",
+            "recip": "#ff3b6b",
             "goods": "#c084fc",
             "ship": "#34d399",
-            "comment": "#fb7185",
+            "comment": "#94a3b8",
         },
     },
     "Светлая классика": {
@@ -45,7 +46,8 @@ THEMES = {
         "page_bg": "#f1f5f9",
         "sidebar_bg": "#ffffff",
         "card_bg": "#ffffff",
-        "recip_card_bg": "#fff7ed",
+        "recip_card_bg": "#fef2f2",
+        "recip_input_bg": "#fff5f5",
         "subcard_bg": "#f8fafc",
         "input_bg": "#ffffff",
         "item_bg": "#f8fafc",
@@ -61,10 +63,10 @@ THEMES = {
         "accents": {
             "order": "#0369a1",
             "sender": "#2563eb",
-            "recip": "#ea580c",
+            "recip": "#dc2626",
             "goods": "#6d28d9",
             "ship": "#047857",
-            "comment": "#be123c",
+            "comment": "#475569",
         },
     },
     "Изумруд СДЭК": {
@@ -73,7 +75,8 @@ THEMES = {
         "page_bg": "#061410",
         "sidebar_bg": "#0a1f19",
         "card_bg": "#0e2921",
-        "recip_card_bg": "#1e1f12",
+        "recip_card_bg": "#261119",
+        "recip_input_bg": "#190b10",
         "subcard_bg": "#091c16",
         "input_bg": "#061510",
         "item_bg": "#113128",
@@ -89,10 +92,10 @@ THEMES = {
         "accents": {
             "order": "#34d399",
             "sender": "#38bdf8",
-            "recip": "#ff9f1c",
+            "recip": "#ff3b6b",
             "goods": "#a78bfa",
             "ship": "#4ade80",
-            "comment": "#fb7185",
+            "comment": "#6ee7b7",
         },
     },
     "Глубокий океан": {
@@ -101,7 +104,8 @@ THEMES = {
         "page_bg": "#071120",
         "sidebar_bg": "#0b192e",
         "card_bg": "#0f223d",
-        "recip_card_bg": "#1e1a14",
+        "recip_card_bg": "#28121c",
+        "recip_input_bg": "#190b12",
         "subcard_bg": "#0a172b",
         "input_bg": "#071222",
         "item_bg": "#13294a",
@@ -117,10 +121,10 @@ THEMES = {
         "accents": {
             "order": "#38bdf8",
             "sender": "#60a5fa",
-            "recip": "#ff9f1c",
+            "recip": "#ff3b6b",
             "goods": "#c084fc",
             "ship": "#2dd4bf",
-            "comment": "#f472b6",
+            "comment": "#93c5fd",
         },
     },
     "Графит и золото": {
@@ -129,7 +133,8 @@ THEMES = {
         "page_bg": "#121212",
         "sidebar_bg": "#1a1a1a",
         "card_bg": "#202020",
-        "recip_card_bg": "#261c10",
+        "recip_card_bg": "#2a1219",
+        "recip_input_bg": "#1c0c11",
         "subcard_bg": "#181818",
         "input_bg": "#121212",
         "item_bg": "#262626",
@@ -145,10 +150,10 @@ THEMES = {
         "accents": {
             "order": "#eab308",
             "sender": "#38bdf8",
-            "recip": "#ff8c00",
+            "recip": "#ff3b6b",
             "goods": "#c084fc",
             "ship": "#22c55e",
-            "comment": "#f87171",
+            "comment": "#a3a3a3",
         },
     },
     "Чёрное золото": {
@@ -157,7 +162,8 @@ THEMES = {
         "page_bg": "#050505",
         "sidebar_bg": "#0a0a0a",
         "card_bg": "#101010",
-        "recip_card_bg": "#1c1306",
+        "recip_card_bg": "#220d14",
+        "recip_input_bg": "#14070b",
         "subcard_bg": "#080808",
         "input_bg": "#050505",
         "item_bg": "#141414",
@@ -173,10 +179,10 @@ THEMES = {
         "accents": {
             "order": "#f5c542",
             "sender": "#38bdf8",
-            "recip": "#ff8c00",
+            "recip": "#ff3b6b",
             "goods": "#d4af37",
             "ship": "#34d399",
-            "comment": "#f87171",
+            "comment": "#a8a29e",
         },
     },
     "Тёплый песок": {
@@ -185,7 +191,8 @@ THEMES = {
         "page_bg": "#f5f0e6",
         "sidebar_bg": "#fbf8f1",
         "card_bg": "#fffdf9",
-        "recip_card_bg": "#fff3e0",
+        "recip_card_bg": "#fee2e2",
+        "recip_input_bg": "#fff5f5",
         "subcard_bg": "#f7f2e7",
         "input_bg": "#ffffff",
         "item_bg": "#f7f2e7",
@@ -201,10 +208,10 @@ THEMES = {
         "accents": {
             "order": "#0369a1",
             "sender": "#1d4ed8",
-            "recip": "#ea580c",
+            "recip": "#dc2626",
             "goods": "#6d28d9",
             "ship": "#047857",
-            "comment": "#be123c",
+            "comment": "#78716c",
         },
     },
 }
@@ -338,7 +345,7 @@ def main(page: ft.Page):
     queue_state = {"active": None, "pending": 0}
     queue_lock = threading.Lock()
 
-    themed_inputs: list[tuple[ft.Control, str]] = []
+    themed_inputs: list[tuple[ft.Control, str, bool]] = []
     themed_checkboxes: list[tuple[ft.Checkbox, str]] = []
     themed_section_cards: list[tuple[ft.Container, ft.Icon, ft.Text, str, bool]] = []
     themed_sub_cards: list[tuple[ft.Container, ft.Icon, ft.Text, str]] = []
@@ -413,6 +420,7 @@ def main(page: ft.Page):
         hint_text: str | None = None,
         prefix_icon=None,
         suffix=None,
+        highlight: bool = False,
     ) -> ft.TextField:
         t = th()
         accent = t["accents"][accent_key]
@@ -431,15 +439,25 @@ def main(page: ft.Page):
             expand=expand,
             width=width,
             filled=True,
-            fill_color=t["input_bg"],
-            border_color=t["input_border"],
+            fill_color=t.get("recip_input_bg", t["input_bg"]) if highlight else t["input_bg"],
+            border_color=accent if highlight else t["input_border"],
+            border_width=2 if highlight else 1,
             focused_border_color=accent,
+            focused_border_width=2.5 if highlight else 2,
             border_radius=8,
-            label_style=ft.TextStyle(color=accent, weight=_w_label(t), size=13),
-            text_style=ft.TextStyle(color=t["text_primary"], weight=_w_input(t), size=15),
+            label_style=ft.TextStyle(
+                color=accent,
+                weight=ft.FontWeight.BOLD if highlight else _w_label(t),
+                size=14 if highlight else 13,
+            ),
+            text_style=ft.TextStyle(
+                color=t["text_primary"],
+                weight=ft.FontWeight.BOLD if highlight else _w_input(t),
+                size=15,
+            ),
             hint_style=ft.TextStyle(color=t["text_secondary"], weight=_w_sub(t), size=13),
         )
-        themed_inputs.append((ctrl, accent_key))
+        themed_inputs.append((ctrl, accent_key, highlight))
         return ctrl
 
     def styled_dd(
@@ -449,6 +467,7 @@ def main(page: ft.Page):
         accent_key: str = "order",
         expand=None,
         width=None,
+        highlight: bool = False,
     ) -> ft.Dropdown:
         t = th()
         accent = t["accents"][accent_key]
@@ -460,14 +479,24 @@ def main(page: ft.Page):
             expand=expand,
             width=width,
             filled=True,
-            fill_color=t["input_bg"],
-            border_color=t["input_border"],
+            fill_color=t.get("recip_input_bg", t["input_bg"]) if highlight else t["input_bg"],
+            border_color=accent if highlight else t["input_border"],
+            border_width=2 if highlight else 1,
             focused_border_color=accent,
+            focused_border_width=2.5 if highlight else 2,
             border_radius=8,
-            label_style=ft.TextStyle(color=accent, weight=_w_label(t), size=13),
-            text_style=ft.TextStyle(color=t["text_primary"], weight=_w_input(t), size=15),
+            label_style=ft.TextStyle(
+                color=accent,
+                weight=ft.FontWeight.BOLD if highlight else _w_label(t),
+                size=14 if highlight else 13,
+            ),
+            text_style=ft.TextStyle(
+                color=t["text_primary"],
+                weight=ft.FontWeight.BOLD if highlight else _w_input(t),
+                size=15,
+            ),
         )
-        themed_inputs.append((ctrl, accent_key))
+        themed_inputs.append((ctrl, accent_key, highlight))
         return ctrl
 
     def styled_cb(label: str, value: bool, accent_key: str, size: int = 13) -> ft.Checkbox:
@@ -507,7 +536,15 @@ def main(page: ft.Page):
     )
     tf_cost_center = styled_tf("Центр затрат", "Москва", accent_key="order", expand=1)
     tf_city_from = styled_tf("Город отправителя", "Москва, Москва, Россия", accent_key="order", expand=1)
-    tf_city_to = styled_tf("Город получателя", "", accent_key="order", expand=1)
+    tf_city_to = styled_tf(
+        "Город получателя",
+        "",
+        hint_text="Укажи город получателя...",
+        prefix_icon=ft.icons.LOCATION_ON,
+        accent_key="recip",
+        expand=1,
+        highlight=True,
+    )
 
     # --- 2. ОТПРАВИТЕЛЬ ---
     tf_sender_company = styled_tf("Компания (ИНН 5408154542)", '"ЭЛЕКТРОКОННЕКТ"', accent_key="sender", expand=1)
@@ -515,13 +552,21 @@ def main(page: ft.Page):
     tf_sender_phone = styled_tf("Телефон отправителя", "+7 916 195 36 94", accent_key="sender", expand=1)
 
     # --- 3. ПОЛУЧАТЕЛЬ ---
-    dd_rec_type = styled_dd("Тип получателя", "ФИЗ. ЛИЦО", ["ФИЗ. ЛИЦО", "ЮР. ЛИЦО"], accent_key="recip", expand=1)
+    dd_rec_type = styled_dd(
+        "Тип получателя",
+        "ФИЗ. ЛИЦО",
+        ["ФИЗ. ЛИЦО", "ЮР. ЛИЦО"],
+        accent_key="recip",
+        expand=1,
+        highlight=True,
+    )
     tf_rec_company = styled_tf(
         "Фирма / Компания",
         "",
         hint_text='Например: ООО "Замоскворечье"',
         accent_key="recip",
         expand=2,
+        highlight=True,
     )
     tf_rec_fio = styled_tf(
         "ФИО получателя",
@@ -529,9 +574,10 @@ def main(page: ft.Page):
         hint_text="Если фамилии нет — подставится фирма",
         accent_key="recip",
         expand=2,
+        highlight=True,
     )
-    tf_rec_phone = styled_tf("Телефон получателя", "", accent_key="recip", expand=1)
-    tf_rec_email = styled_tf("Электронная почта", "", accent_key="recip", expand=1)
+    tf_rec_phone = styled_tf("Телефон получателя", "", accent_key="recip", expand=1, highlight=True)
+    tf_rec_email = styled_tf("Электронная почта", "", accent_key="recip", expand=1, highlight=True)
 
     # --- 4. ТОВАРЫ, ТАРИФ И ДОП. УСЛУГИ ---
     tf_weight = styled_tf("Вес, кг", "0.5", accent_key="goods", expand=1)
@@ -599,7 +645,7 @@ def main(page: ft.Page):
     themed_secondary_texts.append(pvz_status_text)
     pvz_list_view = ft.ListView(height=175, spacing=4)
 
-    # --- 6. КОММЕНТАРИЙ К ЗАКАЗЕ ---
+    # --- 6. КОММЕНТАРИЙ К ЗАКАЗУ ---
     tf_order_comment = styled_tf(
         "Комментарий к заказу",
         "УПД",
@@ -771,7 +817,6 @@ def main(page: ft.Page):
         selected_code = (tf_pvz_code.value or "").strip().lower()
         pvz_list_view.controls.clear()
 
-        # Если в фильтре введён точный код ПВЗ (например TLT8 или MSK1347) — показываем ТОЛЬКО этот пункт
         exact_code_matches = [
             it
             for it in loaded_pvz
@@ -794,7 +839,6 @@ def main(page: ft.Page):
                         continue
                 matched_items.append(item)
 
-        # Выбранный пункт всегда поднимаем в самый верх списка
         if selected_code and len(matched_items) > 1:
             matched_items.sort(key=lambda it: 0 if (it.get("code") or "").strip().lower() == selected_code else 1)
 
@@ -919,6 +963,8 @@ def main(page: ft.Page):
 
         city_clean = (city or "").strip()
         if not city_clean:
+            pvz_status_text.value = "Сначала укажи «Город получателя» в блоке 1 — после этого загрузятся ПВЗ."
+            page.update()
             return
 
         last_fetched_city = city_clean.lower()
@@ -1279,6 +1325,7 @@ def main(page: ft.Page):
         loaded_pvz = []
         last_fetched_city = ""
         pvz_list_view.controls.clear()
+        pvz_status_text.value = "Сначала укажи «Город получателя» в блоке 1 — ПВЗ и постаматы загрузятся автоматически."
         add_log("Поля получателя очищены — можно вводить нового клиента.")
         page.update()
 
@@ -1433,9 +1480,9 @@ def main(page: ft.Page):
             card_bg = t.get("recip_card_bg", t["card_bg"])
             card_border = ft.border.only(
                 left=ft.BorderSide(6, accent),
-                top=ft.BorderSide(1.5, accent),
-                right=ft.BorderSide(1.5, accent),
-                bottom=ft.BorderSide(1.5, accent),
+                top=ft.BorderSide(2, accent),
+                right=ft.BorderSide(2, accent),
+                bottom=ft.BorderSide(2, accent),
             )
         else:
             card_bg = t["card_bg"]
@@ -1935,13 +1982,23 @@ def main(page: ft.Page):
         pinned_footer.bgcolor = t["footer_bg"]
         log_container.bgcolor = t["log_bg"]
 
-        for ctrl, akey in themed_inputs:
+        for ctrl, akey, is_hl in themed_inputs:
             acc = t["accents"][akey]
-            ctrl.fill_color = t["input_bg"]
-            ctrl.border_color = t["input_border"]
+            ctrl.fill_color = t.get("recip_input_bg", t["input_bg"]) if is_hl else t["input_bg"]
+            ctrl.border_color = acc if is_hl else t["input_border"]
+            ctrl.border_width = 2 if is_hl else 1
             ctrl.focused_border_color = acc
-            ctrl.label_style = ft.TextStyle(color=acc, weight=_w_label(t), size=13)
-            ctrl.text_style = ft.TextStyle(color=t["text_primary"], weight=_w_input(t), size=15)
+            ctrl.focused_border_width = 2.5 if is_hl else 2
+            ctrl.label_style = ft.TextStyle(
+                color=acc,
+                weight=ft.FontWeight.BOLD if is_hl else _w_label(t),
+                size=14 if is_hl else 13,
+            )
+            ctrl.text_style = ft.TextStyle(
+                color=t["text_primary"],
+                weight=ft.FontWeight.BOLD if is_hl else _w_input(t),
+                size=15,
+            )
             if hasattr(ctrl, "hint_style"):
                 ctrl.hint_style = ft.TextStyle(color=t["text_secondary"], weight=_w_sub(t), size=13)
 
@@ -1959,9 +2016,9 @@ def main(page: ft.Page):
                 box.bgcolor = t.get("recip_card_bg", t["card_bg"])
                 box.border = ft.border.only(
                     left=ft.BorderSide(6, acc),
-                    top=ft.BorderSide(1.5, acc),
-                    right=ft.BorderSide(1.5, acc),
-                    bottom=ft.BorderSide(1.5, acc),
+                    top=ft.BorderSide(2, acc),
+                    right=ft.BorderSide(2, acc),
+                    bottom=ft.BorderSide(2, acc),
                 )
             else:
                 box.bgcolor = t["card_bg"]
