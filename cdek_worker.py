@@ -1394,7 +1394,8 @@ def _fill_city_field(
 ) -> bool:
     """
     Заполняет поле города отправителя или получателя и выбирает из выпадающего списка
-    именно тот город, который совпадает с указанной областью/регионом (например, Радужный, Владимирская обл., а не ХМАО).
+    строго отдельную строку (а не общий контейнер списка), с учётом области/региона
+    и проверкой, что значение действительно подставилось в поле.
     """
     if not city_value:
         return False
@@ -1425,11 +1426,26 @@ def _fill_city_field(
     region_stems = _extract_region_stems(city_value)
     region_raw = parts[1] if len(parts) > 1 else ""
 
-    def _scan_and_pick(require_region: bool) -> dict:
+    def _is_selected(chosen_text: str = "") -> str | None:
+        try:
+            cur_val = (inp.input_value() or "").strip()
+        except Exception:
+            return None
+        cv = re.sub(r"\s+", " ", cur_val.lower().replace("ё", "е")).strip()
+        ct = re.sub(r"\s+", " ", (chosen_text or "").lower().replace("ё", "е")).strip()
+        if not cv:
+            return None
+        if "," in cv and city_norm in cv:
+            return cur_val
+        if ct and cv == ct and len(cv) > len(city_norm):
+            return cur_val
+        return None
+
+    def _scan_option(require_region: bool) -> dict:
         try:
             box = inp.bounding_box()
             if not box:
-                return {"clicked": False, "count": 0, "region_matched": False, "text": ""}
+                return {"found": False, "count": 0, "region_matched": False, "text": "", "cx": 0, "cy": 0}
             return page.evaluate(
                 """({ix, iy, iw, ih, cityNorm, regionStems, requireRegion}) => {
                     const norm = (s) => (s || '').toLowerCase().replace(/ё/g, 'е').replace(/\\s+/g, ' ').trim();
@@ -1437,68 +1453,93 @@ def _fill_city_field(
                         const s = window.getComputedStyle(el);
                         if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity) === 0) return false;
                         const r = el.getBoundingClientRect();
-                        return r.width >= 80 && r.height >= 16 && r.height <= 90;
+                        return r.width >= 60 && r.height >= 16 && r.height <= 85;
                     };
 
+                    const bannedTags = new Set(['UL', 'OL', 'NAV', 'FORM', 'TABLE', 'TBODY', 'SECTION', 'INPUT', 'TEXTAREA']);
                     const els = Array.from(document.querySelectorAll(
                         'li, [role="option"], [class*="option" i], [class*="item" i], [class*="dropdown" i] div, [class*="list" i] div, [class*="menu" i] div, div, span'
                     ));
 
                     const candidates = [];
                     for (const el of els) {
-                        if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || !isVis(el)) continue;
-                        if (el.children.length > 5) continue;
+                        if (bannedTags.has(el.tagName) || !isVis(el)) continue;
+                        if (el.children.length > 4) continue;
                         const r = el.getBoundingClientRect();
                         if (r.top < iy + ih - 10 || r.top > iy + ih + 460) continue;
                         if (Math.abs(r.left - ix) > 220) continue;
 
                         const raw = (el.innerText || el.textContent || '').trim();
-                        if (!raw || raw.length > 180 || raw.includes('\\n\\n')) continue;
+                        if (!raw || raw.length > 160) continue;
+
+                        // Пропускаем общий контейнер списка, в котором склеены 2+ строки через перенос
+                        const lines = raw.split(/\\r?\\n/).map(l => l.trim()).filter(Boolean);
+                        if (lines.length > 1) continue;
+
                         const txt = norm(raw);
                         if (!txt.includes(cityNorm)) continue;
 
-                        // Пропускаем контейнер, если внутри него есть дочерний элемент с тем же текстом
-                        const childSame = Array.from(el.children).some(
-                            c => norm(c.innerText || c.textContent || '') === txt
-                        );
-                        if (childSame) continue;
+                        // Пропускаем обёртку, если внутри неё уже есть более глубокая строка с тем же текстом или с запятой
+                        const hasBetterDescendant = Array.from(el.querySelectorAll('*')).some(c => {
+                            if (!isVis(c)) return false;
+                            const ct = norm(c.innerText || c.textContent || '');
+                            return ct === txt || (ct.includes(cityNorm) && ct.includes(','));
+                        });
+                        if (hasBetterDescendant) continue;
 
-                        // В подсказке города СДЭК почти всегда есть запятая (напр. "Радужный, Владимирская обл.")
                         const hasComma = txt.includes(',');
+                        const firstPart = txt.split(',')[0].trim();
+                        const exactCity = firstPart === cityNorm;
+
                         let regHits = 0;
                         for (const st of regionStems) {
                             if (txt.includes(st)) regHits++;
                         }
 
                         let score = 0;
-                        if (txt.startsWith(cityNorm)) score += 30;
-                        if (hasComma) score += 20;
+                        if (exactCity) score += 50;
+                        else if (txt.startsWith(cityNorm)) score += 30;
+                        if (hasComma) score += 25;
+                        if (el.tagName === 'LI' || el.getAttribute('role') === 'option') score += 10;
                         if (regHits > 0) score += 100 * regHits;
 
-                        candidates.push({el, raw, score, regHits, top: r.top});
+                        let depth = 0;
+                        let p = el;
+                        while (p) { depth++; p = p.parentElement; }
+
+                        candidates.push({el, raw, score, regHits, top: r.top, depth});
                     }
 
-                    // Убираем дубликаты по тексту (оставляем самый глубокий/точный элемент)
+                    if (candidates.length === 0) {
+                        return {found: false, count: 0, region_matched: false, text: '', cx: 0, cy: 0};
+                    }
+
+                    // Убираем дубликаты по тексту — оставляем самый глубокий/точный элемент (строку, а не обёртку)
                     const byText = new Map();
                     for (const c of candidates) {
                         const prev = byText.get(c.raw);
-                        if (!prev || c.score > prev.score) byText.set(c.raw, c);
+                        if (!prev || c.score > prev.score || (c.score === prev.score && c.depth > prev.depth)) {
+                            byText.set(c.raw, c);
+                        }
                     }
                     const uniq = Array.from(byText.values());
-                    if (uniq.length === 0) {
-                        return {clicked: false, count: 0, region_matched: false, text: ''};
-                    }
-
                     uniq.sort((a, b) => (b.score - a.score) || (a.top - b.top));
                     const best = uniq[0];
 
                     if (requireRegion && regionStems.length > 0 && best.regHits === 0) {
-                        return {clicked: false, count: uniq.length, region_matched: false, text: best.raw};
+                        return {found: false, count: uniq.length, region_matched: false, text: best.raw, cx: 0, cy: 0};
                     }
 
                     best.el.scrollIntoView({block: 'center'});
-                    best.el.click();
-                    return {clicked: true, count: uniq.length, region_matched: best.regHits > 0, text: best.raw};
+                    const r2 = best.el.getBoundingClientRect();
+                    return {
+                        found: true,
+                        count: uniq.length,
+                        region_matched: best.regHits > 0,
+                        text: best.raw,
+                        cx: r2.left + r2.width / 2,
+                        cy: r2.top + r2.height / 2,
+                    };
                 }""",
                 {
                     "ix": box["x"],
@@ -1509,64 +1550,75 @@ def _fill_city_field(
                     "regionStems": region_stems,
                     "requireRegion": require_region,
                 },
-            ) or {"clicked": False, "count": 0, "region_matched": False, "text": ""}
+            ) or {"found": False, "count": 0, "region_matched": False, "text": "", "cx": 0, "cy": 0}
         except Exception:
-            return {"clicked": False, "count": 0, "region_matched": False, "text": ""}
+            return {"found": False, "count": 0, "region_matched": False, "text": "", "cx": 0, "cy": 0}
 
-    # Попытка 1: вводим название города и ищем в выпадающем списке точное совпадение по области
+    def _pick_and_verify(require_region: bool) -> bool:
+        res = _scan_option(require_region=require_region)
+        if not res.get("found"):
+            return False
+        cx, cy = res.get("cx", 0), res.get("cy", 0)
+        chosen_text = res.get("text", "")
+        if cx > 0 and cy > 0:
+            page.mouse.click(cx, cy)
+            page.wait_for_timeout(700)
+            selected = _is_selected(chosen_text)
+            if selected:
+                if log:
+                    log(f"-> Выбран город: {selected}")
+                return True
+
+            # Повторный клик с задержкой mousedown -> mouseup
+            page.mouse.move(cx, cy)
+            page.mouse.down()
+            page.wait_for_timeout(80)
+            page.mouse.up()
+            page.wait_for_timeout(700)
+            selected = _is_selected(chosen_text)
+            if selected:
+                if log:
+                    log(f"-> Выбран город: {selected}")
+                return True
+        return False
+
+    # Попытка 1: вводим название города и выбираем точное совпадение
     if not _fill_locator(inp, city_short):
         return False
     page.wait_for_timeout(1500)
 
     if region_stems:
-        res1 = _scan_and_pick(require_region=True)
-        if res1.get("clicked"):
-            page.wait_for_timeout(700)
-            if log:
-                log(f"-> Выбран город: {res1.get('text')}")
+        if _pick_and_verify(require_region=True):
             return True
-
-        # Если список показал только один город — выбираем его сразу
-        if res1.get("count") == 1:
-            res_one = _scan_and_pick(require_region=False)
-            if res_one.get("clicked"):
-                page.wait_for_timeout(700)
-                if log:
-                    log(f"-> Выбран город: {res_one.get('text')}")
-                return True
 
         # Попытка 2: вводим «Город, Область» (если нужный регион не влез в первые подсказки)
         if region_raw:
             combo = f"{city_short}, {region_raw}"
             if _fill_locator(inp, combo):
                 page.wait_for_timeout(1500)
-                res2 = _scan_and_pick(require_region=True)
-                if res2.get("clicked"):
-                    page.wait_for_timeout(700)
-                    if log:
-                        log(f"-> Выбран город: {res2.get('text')}")
+                if _pick_and_verify(require_region=True):
                     return True
-                res2_any = _scan_and_pick(require_region=False)
-                if res2_any.get("clicked"):
-                    page.wait_for_timeout(700)
-                    if log:
-                        log(f"-> Выбран город: {res2_any.get('text')}")
+                if _pick_and_verify(require_region=False):
                     return True
 
-            # Возвращаем короткое название города, если СДЭК не понял формулировку области (напр. «г/о Люберцы»)
             _fill_locator(inp, city_short)
             page.wait_for_timeout(1400)
 
-    res_fallback = _scan_and_pick(require_region=False)
-    if res_fallback.get("clicked"):
-        page.wait_for_timeout(700)
-        if log:
-            log(f"-> Выбран город: {res_fallback.get('text')}")
+    if _pick_and_verify(require_region=False):
         return True
 
+    # Резерв: клавиши стрелка вниз + Enter по активному полю
+    try:
+        inp.click()
+        page.wait_for_timeout(250)
+    except Exception:
+        pass
     page.keyboard.press("ArrowDown")
     page.keyboard.press("Enter")
     page.wait_for_timeout(700)
+    selected = _is_selected()
+    if log and selected:
+        log(f"-> Выбран город: {selected}")
     return True
 
 
