@@ -239,6 +239,14 @@ RU_WEEKDAYS = [
 ]
 
 
+def _plural_windows(n: int) -> str:
+    if n % 10 == 1 and n % 100 != 11:
+        return f"{n} окно"
+    if 2 <= n % 10 <= 4 and not (12 <= n % 100 <= 14):
+        return f"{n} окна"
+    return f"{n} окон"
+
+
 def _normalize_recipient(item: dict) -> dict:
     """
     Приводит запись получателя к формату с двумя отдельными полями: company и fio.
@@ -342,8 +350,10 @@ def main(page: ft.Page):
     tomorrow = today + datetime.timedelta(days=1)
 
     order_queue: queue.Queue = queue.Queue()
-    queue_state = {"active": None, "pending": 0}
+    # По умолчанию очередь отключена — заказы запускаются одновременно в разных окнах
+    queue_state = {"enabled": False, "active_jobs": [], "pending": 0}
     queue_lock = threading.Lock()
+    ui_lock = threading.RLock()
 
     themed_inputs: list[tuple[ft.Control, str, bool]] = []
     themed_checkboxes: list[tuple[ft.Checkbox, str]] = []
@@ -665,11 +675,12 @@ def main(page: ft.Page):
     log_view = ft.ListView(height=72, spacing=2, auto_scroll=True)
 
     def add_log(msg: str):
-        t = th()
-        log_view.controls.append(ft.Text(msg, size=12, color=t["text_primary"], weight=_w_sub(t)))
-        if len(log_view.controls) > 120:
-            log_view.controls.pop(0)
-        page.update()
+        with ui_lock:
+            t = th()
+            log_view.controls.append(ft.Text(msg, size=12, color=t["text_primary"], weight=_w_sub(t)))
+            if len(log_view.controls) > 150:
+                log_view.controls.pop(0)
+            page.update()
 
     def set_date(d: datetime.date):
         tf_pickup_date.value = d.strftime("%d.%m.%Y")
@@ -716,13 +727,6 @@ def main(page: ft.Page):
         return out
 
     def _token_matches_words(tok: str, hay_words: list[str], hay_full: str) -> bool:
-        """
-        Умное совпадение токена:
-        - числа (номер дома) совпадают точно или с буквой/корпусом (24 -> 24, 24а, 24к1), но НЕ '1' внутри '165';
-        - числа от 3 цифр также находят код ПВЗ по цифровому хвосту (1347 -> MSK1347);
-        - коды ПВЗ (латиница+цифры) проверяются с начала слова;
-        - слова сравниваются и напрямую, и по основе (Комсомольская -> Комсомольский).
-        """
         if tok.isdigit():
             for w in hay_words:
                 if w == tok:
@@ -746,11 +750,6 @@ def main(page: ft.Page):
         return stem in hay_full
 
     def _find_best_pvz(items: list[dict], target_code: str, target_addr: str) -> dict | None:
-        """
-        Автоматически определяет нужный пункт среди ВСЕХ типов (и Пункт выдачи, и Постамат):
-        1) точный код (например MSK1347 или TLT8) имеет абсолютный приоритет;
-        2) поиск по адресу требует совпадения улицы (иначе чужой адрес по одной цифре не подставится).
-        """
         if not items:
             return None
 
@@ -810,140 +809,141 @@ def main(page: ft.Page):
         render_pvz_list()
 
     def render_pvz_list(_=None):
-        t = th()
-        raw_query = (tf_pvz_search.value or "").strip().lower()
-        tokens = _extract_tokens(raw_query)
-        t_filter = dd_pvz_type_filter.value or "Все"
-        selected_code = (tf_pvz_code.value or "").strip().lower()
-        pvz_list_view.controls.clear()
+        with ui_lock:
+            t = th()
+            raw_query = (tf_pvz_search.value or "").strip().lower()
+            tokens = _extract_tokens(raw_query)
+            t_filter = dd_pvz_type_filter.value or "Все"
+            selected_code = (tf_pvz_code.value or "").strip().lower()
+            pvz_list_view.controls.clear()
 
-        exact_code_matches = [
-            it
-            for it in loaded_pvz
-            if raw_query
-            and (t_filter == "Все" or it.get("type") == t_filter)
-            and (it.get("code") or "").strip().lower() == raw_query
-        ]
+            exact_code_matches = [
+                it
+                for it in loaded_pvz
+                if raw_query
+                and (t_filter == "Все" or it.get("type") == t_filter)
+                and (it.get("code") or "").strip().lower() == raw_query
+            ]
 
-        matched_items: list[dict] = []
-        if exact_code_matches:
-            matched_items = exact_code_matches
-        else:
-            for item in loaded_pvz:
-                if t_filter != "Все" and item.get("type") != t_filter:
-                    continue
-                if tokens:
-                    haystack = _norm_search_text(f"{item.get('code', '')} {item.get('address', '')} {item.get('city', '')}")
-                    hay_words = haystack.split()
-                    if not all(_token_matches_words(tok, hay_words, haystack) for tok in tokens):
+            matched_items: list[dict] = []
+            if exact_code_matches:
+                matched_items = exact_code_matches
+            else:
+                for item in loaded_pvz:
+                    if t_filter != "Все" and item.get("type") != t_filter:
                         continue
-                matched_items.append(item)
+                    if tokens:
+                        haystack = _norm_search_text(f"{item.get('code', '')} {item.get('address', '')} {item.get('city', '')}")
+                        hay_words = haystack.split()
+                        if not all(_token_matches_words(tok, hay_words, haystack) for tok in tokens):
+                            continue
+                    matched_items.append(item)
 
-        if selected_code and len(matched_items) > 1:
-            matched_items.sort(key=lambda it: 0 if (it.get("code") or "").strip().lower() == selected_code else 1)
+            if selected_code and len(matched_items) > 1:
+                matched_items.sort(key=lambda it: 0 if (it.get("code") or "").strip().lower() == selected_code else 1)
 
-        matched_count = len(matched_items)
-        max_render = 60
+            matched_count = len(matched_items)
+            max_render = 60
 
-        for item in matched_items[:max_render]:
-            is_postamat = item.get("type") == "Постамат"
-            badge_color = t["accents"]["order"] if is_postamat else t["accents"]["ship"]
-            is_selected = bool(selected_code and (item.get("code") or "").strip().lower() == selected_code)
+            for item in matched_items[:max_render]:
+                is_postamat = item.get("type") == "Постамат"
+                badge_color = t["accents"]["order"] if is_postamat else t["accents"]["ship"]
+                is_selected = bool(selected_code and (item.get("code") or "").strip().lower() == selected_code)
 
-            pvz_list_view.controls.append(
-                ft.Container(
-                    bgcolor=t["item_selected_bg"] if is_selected else t["item_bg"],
-                    border=ft.border.all(2 if is_selected else 1, badge_color if is_selected else t["border"]),
-                    border_radius=8,
-                    padding=ft.padding.symmetric(horizontal=10, vertical=6),
-                    on_click=lambda e, it=item: select_pvz(it),
-                    content=ft.Row(
-                        [
-                            ft.Container(width=8, height=8, border_radius=4, bgcolor=badge_color),
-                            ft.Column(
-                                [
-                                    ft.Row(
-                                        [
-                                            ft.Container(
-                                                bgcolor=t["input_bg"],
-                                                border=ft.border.all(1, badge_color),
-                                                border_radius=4,
-                                                padding=ft.padding.symmetric(horizontal=6, vertical=1),
-                                                content=ft.Text(
-                                                    item.get("code", "") or "ПВЗ",
+                pvz_list_view.controls.append(
+                    ft.Container(
+                        bgcolor=t["item_selected_bg"] if is_selected else t["item_bg"],
+                        border=ft.border.all(2 if is_selected else 1, badge_color if is_selected else t["border"]),
+                        border_radius=8,
+                        padding=ft.padding.symmetric(horizontal=10, vertical=6),
+                        on_click=lambda e, it=item: select_pvz(it),
+                        content=ft.Row(
+                            [
+                                ft.Container(width=8, height=8, border_radius=4, bgcolor=badge_color),
+                                ft.Column(
+                                    [
+                                        ft.Row(
+                                            [
+                                                ft.Container(
+                                                    bgcolor=t["input_bg"],
+                                                    border=ft.border.all(1, badge_color),
+                                                    border_radius=4,
+                                                    padding=ft.padding.symmetric(horizontal=6, vertical=1),
+                                                    content=ft.Text(
+                                                        item.get("code", "") or "ПВЗ",
+                                                        size=11,
+                                                        weight=ft.FontWeight.BOLD,
+                                                        color=badge_color,
+                                                    ),
+                                                ),
+                                                ft.Text(
+                                                    item.get("type", ""),
+                                                    size=11,
+                                                    weight=_w_label(t),
+                                                    color=badge_color,
+                                                ),
+                                                ft.Text(
+                                                    "✓ ВЫБРАН" if is_selected else "",
                                                     size=11,
                                                     weight=ft.FontWeight.BOLD,
                                                     color=badge_color,
                                                 ),
-                                            ),
-                                            ft.Text(
-                                                item.get("type", ""),
-                                                size=11,
-                                                weight=_w_label(t),
-                                                color=badge_color,
-                                            ),
-                                            ft.Text(
-                                                "✓ ВЫБРАН" if is_selected else "",
-                                                size=11,
-                                                weight=ft.FontWeight.BOLD,
-                                                color=badge_color,
-                                            ),
-                                            ft.Text(
-                                                f"• {item.get('work_time', '')}" if item.get("work_time") else "",
-                                                size=11,
-                                                weight=_w_sub(t),
-                                                color=t["text_secondary"],
-                                            ),
-                                        ],
-                                        spacing=6,
-                                        wrap=True,
-                                    ),
-                                    ft.Text(
-                                        item.get("address", ""),
-                                        size=13,
-                                        weight=ft.FontWeight.BOLD,
-                                        color=t["pvz_addr"],
-                                    ),
-                                ],
-                                spacing=2,
-                                expand=True,
-                            ),
-                            ft.Icon(
-                                ft.icons.CHECK_CIRCLE if is_selected else ft.icons.CHECK_CIRCLE_OUTLINE,
-                                size=18,
-                                color=badge_color,
-                            ),
-                        ],
-                        spacing=8,
-                    ),
+                                                ft.Text(
+                                                    f"• {item.get('work_time', '')}" if item.get("work_time") else "",
+                                                    size=11,
+                                                    weight=_w_sub(t),
+                                                    color=t["text_secondary"],
+                                                ),
+                                            ],
+                                            spacing=6,
+                                            wrap=True,
+                                        ),
+                                        ft.Text(
+                                            item.get("address", ""),
+                                            size=13,
+                                            weight=ft.FontWeight.BOLD,
+                                            color=t["pvz_addr"],
+                                        ),
+                                    ],
+                                    spacing=2,
+                                    expand=True,
+                                ),
+                                ft.Icon(
+                                    ft.icons.CHECK_CIRCLE if is_selected else ft.icons.CHECK_CIRCLE_OUTLINE,
+                                    size=18,
+                                    color=badge_color,
+                                ),
+                            ],
+                            spacing=8,
+                        ),
+                    )
                 )
-            )
 
-        if matched_count > max_render:
-            pvz_list_view.controls.append(
-                ft.Container(
-                    padding=8,
-                    content=ft.Text(
-                        f"Показаны первые {max_render} из {matched_count} пунктов — уточни улицу, дом или код ПВЗ в фильтре.",
-                        size=12,
-                        weight=_w_sub(t),
-                        color=t["text_secondary"],
-                    ),
+            if matched_count > max_render:
+                pvz_list_view.controls.append(
+                    ft.Container(
+                        padding=8,
+                        content=ft.Text(
+                            f"Показаны первые {max_render} из {matched_count} пунктов — уточни улицу, дом или код ПВЗ в фильтре.",
+                            size=12,
+                            weight=_w_sub(t),
+                            color=t["text_secondary"],
+                        ),
+                    )
                 )
-            )
-        elif loaded_pvz and matched_count == 0:
-            pvz_list_view.controls.append(
-                ft.Container(
-                    padding=10,
-                    content=ft.Text(
-                        "По фильтру ничего не найдено — нажми × в строке фильтра или выбери «Все» в типе пункта.",
-                        size=12,
-                        weight=_w_sub(t),
-                        color=t["accents"]["recip"],
-                    ),
+            elif loaded_pvz and matched_count == 0:
+                pvz_list_view.controls.append(
+                    ft.Container(
+                        padding=10,
+                        content=ft.Text(
+                            "По фильтру ничего не найдено — нажми × в строке фильтра или выбери «Все» в типе пункта.",
+                            size=12,
+                            weight=_w_sub(t),
+                            color=t["accents"]["recip"],
+                        ),
+                    )
                 )
-            )
-        page.update()
+            page.update()
 
     btn_load_pvz = ft.ElevatedButton(
         "Загрузить ПВЗ из интернета",
@@ -1202,79 +1202,80 @@ def main(page: ft.Page):
         page.open(dlg)
 
     def refresh_recipients(_=None):
-        t = th()
-        query = (tf_search.value or "").strip().lower()
-        recipients_list.controls.clear()
-        for item in recipients:
-            haystack = " ".join(
-                [
-                    item.get("name", ""),
-                    item.get("company", ""),
-                    item.get("fio", ""),
-                    item.get("phone", ""),
-                    item.get("city_to", ""),
-                ]
-            ).lower()
-            if query and query not in haystack:
-                continue
+        with ui_lock:
+            t = th()
+            query = (tf_search.value or "").strip().lower()
+            recipients_list.controls.clear()
+            for item in recipients:
+                haystack = " ".join(
+                    [
+                        item.get("name", ""),
+                        item.get("company", ""),
+                        item.get("fio", ""),
+                        item.get("phone", ""),
+                        item.get("city_to", ""),
+                    ]
+                ).lower()
+                if query and query not in haystack:
+                    continue
 
-            comp = (item.get("company") or "").strip()
-            fio = (item.get("fio") or "").strip()
-            city = (item.get("city_to") or "").strip()
-            title_text = comp or fio or item.get("name", "")
-            if comp and fio and comp.lower() != fio.lower():
-                sub_text = f"{fio} • {city}" if city else fio
-            else:
-                sub_text = city
+                comp = (item.get("company") or "").strip()
+                fio = (item.get("fio") or "").strip()
+                city = (item.get("city_to") or "").strip()
+                title_text = comp or fio or item.get("name", "")
+                if comp and fio and comp.lower() != fio.lower():
+                    sub_text = f"{fio} • {city}" if city else fio
+                else:
+                    sub_text = city
 
-            is_org = item.get("recipient_type") == "ЮР. ЛИЦО"
-            recipients_list.controls.append(
-                ft.Container(
-                    bgcolor=t["item_bg"],
-                    border=ft.border.all(1, t["border"]),
-                    border_radius=9,
-                    padding=ft.padding.symmetric(horizontal=12, vertical=10),
-                    content=ft.Row(
-                        [
-                            ft.Icon(
-                                ft.icons.BUSINESS if is_org else ft.icons.PERSON,
-                                size=19,
-                                color=t["accents"]["recip"],
-                            ),
-                            ft.Column(
-                                [
-                                    ft.Text(
-                                        title_text,
-                                        size=14,
-                                        weight=_w_label(t),
-                                        color=t["text_primary"],
-                                    ),
-                                    ft.Text(
-                                        sub_text,
-                                        size=12,
-                                        weight=_w_sub(t),
-                                        color=t["text_secondary"],
-                                    ),
-                                ],
-                                spacing=2,
-                                expand=True,
-                            ),
-                            ft.IconButton(
-                                icon=ft.icons.EDIT,
-                                icon_size=18,
-                                icon_color=t["accents"]["order"],
-                                tooltip="Редактировать / удалить получателя",
-                                on_click=lambda e, it=item: open_edit_recipient_dialog(it),
-                            ),
-                        ],
-                        spacing=6,
-                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                    ),
-                    on_click=lambda e, it=item: apply_recipient(it),
+                is_org = item.get("recipient_type") == "ЮР. ЛИЦО"
+                recipients_list.controls.append(
+                    ft.Container(
+                        bgcolor=t["item_bg"],
+                        border=ft.border.all(1, t["border"]),
+                        border_radius=9,
+                        padding=ft.padding.symmetric(horizontal=12, vertical=10),
+                        content=ft.Row(
+                            [
+                                ft.Icon(
+                                    ft.icons.BUSINESS if is_org else ft.icons.PERSON,
+                                    size=19,
+                                    color=t["accents"]["recip"],
+                                ),
+                                ft.Column(
+                                    [
+                                        ft.Text(
+                                            title_text,
+                                            size=14,
+                                            weight=_w_label(t),
+                                            color=t["text_primary"],
+                                        ),
+                                        ft.Text(
+                                            sub_text,
+                                            size=12,
+                                            weight=_w_sub(t),
+                                            color=t["text_secondary"],
+                                        ),
+                                    ],
+                                    spacing=2,
+                                    expand=True,
+                                ),
+                                ft.IconButton(
+                                    icon=ft.icons.EDIT,
+                                    icon_size=18,
+                                    icon_color=t["accents"]["order"],
+                                    tooltip="Редактировать / удалить получателя",
+                                    on_click=lambda e, it=item: open_edit_recipient_dialog(it),
+                                ),
+                            ],
+                            spacing=6,
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        ),
+                        on_click=lambda e, it=item: apply_recipient(it),
+                    )
                 )
-            )
-        recipients_header.value = f"Справочник получателей ({len(recipients)})"
-        page.update()
+            recipients_header.value = f"Справочник получателей ({len(recipients)})"
+            page.update()
 
     def save_current_to_base(_=None, silent: bool = False):
         comp_val = tf_rec_company.value.strip()
@@ -1338,19 +1339,33 @@ def main(page: ft.Page):
     )
     themed_accent_texts.append((recipients_header, "recip"))
 
-    # --- ЗАКРЕПЛЁННАЯ КНОПКА «СОЗДАТЬ ЗАКАЗ» + СЧЁТЧИК ОЧЕРЕДИ ---
-    queue_badge_text = ft.Text("Очередь: 0 (свободно)", size=13, weight=ft.FontWeight.BOLD, color="#34d399")
+    # --- ЗАКРЕПЛЁННАЯ КНОПКА «СОЗДАТЬ ЗАКАЗ» + ПЕРЕКЛЮЧАТЕЛЬ ОЧЕРЕДИ + СТАТУС ---
+    queue_badge_text = ft.Text("Окна: 0 (свободно)", size=13, weight=ft.FontWeight.BOLD, color="#34d399")
     queue_badge = ft.Container(
         bgcolor="#0f2922",
         border=ft.border.all(1, "#10b981"),
         border_radius=10,
-        padding=ft.padding.symmetric(horizontal=14, vertical=14),
+        padding=ft.padding.symmetric(horizontal=12, vertical=14),
         content=ft.Row(
             [
                 ft.Icon(ft.icons.LAYERS, size=18, color="#34d399"),
                 queue_badge_text,
             ],
             spacing=6,
+        ),
+    )
+
+    btn_queue_toggle = ft.ElevatedButton(
+        text="Очередь: ВЫКЛ",
+        icon=ft.icons.OPEN_IN_NEW,
+        bgcolor="#0c2538",
+        color="#38bdf8",
+        height=52,
+        tooltip="Очередь отключена: заказы запускаются одновременно в разных окнах. Нажми, чтобы включить очередь по одному.",
+        style=ft.ButtonStyle(
+            side=ft.BorderSide(1.5, "#38bdf8"),
+            shape=ft.RoundedRectangleBorder(radius=10),
+            text_style=ft.TextStyle(weight=ft.FontWeight.BOLD, size=13),
         ),
     )
 
@@ -1369,40 +1384,105 @@ def main(page: ft.Page):
 
     def update_queue_badge():
         with queue_lock:
-            active = queue_state["active"]
+            enabled = queue_state["enabled"]
+            active_jobs = list(queue_state["active_jobs"])
             pending = queue_state["pending"]
-        if active:
-            short_name = active[:22] + ("…" if len(active) > 22 else "")
-            queue_badge_text.value = f"В работе: {short_name} | В очереди: {pending}"
-            queue_badge.bgcolor = "#2a2210"
-            queue_badge.border = ft.border.all(1, "#fbbf24")
-            queue_badge_text.color = "#fbbf24"
+
+        with ui_lock:
+            if enabled:
+                btn_queue_toggle.text = "Очередь: ВКЛ"
+                btn_queue_toggle.icon = ft.icons.FORMAT_LIST_NUMBERED
+                btn_queue_toggle.bgcolor = "#2a2210"
+                btn_queue_toggle.color = "#fbbf24"
+                btn_queue_toggle.tooltip = (
+                    "Очередь включена: заказы выполняются строго по одному. "
+                    "Нажми, чтобы отключить и запускать сразу в разных окнах."
+                )
+                btn_queue_toggle.style = ft.ButtonStyle(
+                    side=ft.BorderSide(1.5, "#fbbf24"),
+                    shape=ft.RoundedRectangleBorder(radius=10),
+                    text_style=ft.TextStyle(weight=ft.FontWeight.BOLD, size=13),
+                )
+            else:
+                btn_queue_toggle.text = "Очередь: ВЫКЛ"
+                btn_queue_toggle.icon = ft.icons.OPEN_IN_NEW
+                btn_queue_toggle.bgcolor = "#0c2538"
+                btn_queue_toggle.color = "#38bdf8"
+                btn_queue_toggle.tooltip = (
+                    "Очередь отключена: заказы запускаются одновременно в разных окнах. "
+                    "Нажми, чтобы включить очередь по одному."
+                )
+                btn_queue_toggle.style = ft.ButtonStyle(
+                    side=ft.BorderSide(1.5, "#38bdf8"),
+                    shape=ft.RoundedRectangleBorder(radius=10),
+                    text_style=ft.TextStyle(weight=ft.FontWeight.BOLD, size=13),
+                )
+
+            n_active = len(active_jobs)
+            if n_active == 0 and pending == 0:
+                queue_badge_text.value = "Очередь: 0 (свободно)" if enabled else "Окна: 0 (свободно)"
+                queue_badge.bgcolor = "#0f2922"
+                queue_badge.border = ft.border.all(1, "#10b981")
+                queue_badge_text.color = "#34d399"
+            elif n_active == 1:
+                short_name = active_jobs[0][:18] + ("…" if len(active_jobs[0]) > 18 else "")
+                if enabled or pending > 0:
+                    queue_badge_text.value = f"В работе: {short_name} | Очередь: {pending}"
+                else:
+                    queue_badge_text.value = f"В работе: {short_name} (1 окно)"
+                queue_badge.bgcolor = "#2a2210"
+                queue_badge.border = ft.border.all(1, "#fbbf24")
+                queue_badge_text.color = "#fbbf24"
+            else:
+                win_str = _plural_windows(n_active)
+                if pending > 0:
+                    queue_badge_text.value = f"В работе: {win_str} | Очередь: {pending}"
+                else:
+                    queue_badge_text.value = f"В работе: {win_str}"
+                queue_badge.bgcolor = "#2a2210"
+                queue_badge.border = ft.border.all(1, "#fbbf24")
+                queue_badge_text.color = "#fbbf24"
+
+            page.update()
+
+    def on_queue_toggle(_):
+        with queue_lock:
+            queue_state["enabled"] = not queue_state["enabled"]
+            is_on = queue_state["enabled"]
+        update_queue_badge()
+        if is_on:
+            add_log("Режим очереди ВКЛЮЧЁН — заказы будут оформляться по одному.")
         else:
-            queue_badge_text.value = "Очередь: 0 (свободно)"
-            queue_badge.bgcolor = "#0f2922"
-            queue_badge.border = ft.border.all(1, "#10b981")
-            queue_badge_text.color = "#34d399"
-        page.update()
+            add_log("Режим очереди ОТКЛЮЧЁН — заказы запускаются сразу одновременно в разных окнах.")
+
+    btn_queue_toggle.on_click = on_queue_toggle
+
+    def _execute_order_job(payload: dict, from_queue: bool):
+        rec_label = payload.get("recipient_company") or payload.get("recipient_fio") or "Заказ"
+        with queue_lock:
+            if from_queue:
+                queue_state["pending"] = max(0, queue_state["pending"] - 1)
+            queue_state["active_jobs"].append(rec_label)
+        update_queue_badge()
+        add_log(f"=== Старт заказа: {rec_label} ({payload.get('city_to', '')}) ===")
+        try:
+            run_cdek_order(payload, add_log)
+        except Exception as exc:
+            add_log(f"[ОШИБКА {rec_label}]: {exc}")
+        finally:
+            with queue_lock:
+                if rec_label in queue_state["active_jobs"]:
+                    queue_state["active_jobs"].remove(rec_label)
+            refresh_history()
+            refresh_tracks()
+            update_queue_badge()
 
     def queue_worker_loop():
         while True:
             payload = order_queue.get()
-            rec_label = payload.get("recipient_company") or payload.get("recipient_fio") or "Заказ"
-            with queue_lock:
-                queue_state["pending"] = max(0, queue_state["pending"] - 1)
-                queue_state["active"] = rec_label
-            update_queue_badge()
-            add_log(f"=== Старт заказа: {rec_label} ({payload.get('city_to', '')}) ===")
             try:
-                run_cdek_order(payload, add_log)
-            except Exception as exc:
-                add_log(f"[ОШИБКА {rec_label}]: {exc}")
+                _execute_order_job(payload, from_queue=True)
             finally:
-                with queue_lock:
-                    queue_state["active"] = None
-                refresh_history()
-                refresh_tracks()
-                update_queue_badge()
                 order_queue.task_done()
 
     threading.Thread(target=queue_worker_loop, daemon=True).start()
@@ -1462,11 +1542,20 @@ def main(page: ft.Page):
         }
 
         with queue_lock:
-            queue_state["pending"] += 1
-            pos = queue_state["pending"]
-        order_queue.put(order_payload)
-        add_log(f"+ Добавлен в очередь (#{pos}): {rec_key or 'Без имени'} — {tf_city_to.value}")
-        update_queue_badge()
+            use_queue = queue_state["enabled"]
+            if use_queue:
+                queue_state["pending"] += 1
+                pos = queue_state["pending"]
+            else:
+                pos = 0
+
+        if use_queue:
+            order_queue.put(order_payload)
+            add_log(f"+ Добавлен в очередь (#{pos}): {rec_key or 'Без имени'} — {tf_city_to.value}")
+            update_queue_badge()
+        else:
+            add_log(f"⚡ Запуск в отдельном окне: {rec_key or 'Без имени'} — {tf_city_to.value}")
+            threading.Thread(target=_execute_order_job, args=(order_payload, False), daemon=True).start()
 
     btn_run.on_click = on_run_click
 
@@ -1520,7 +1609,7 @@ def main(page: ft.Page):
     # --- ШАПКА ---
     header_title = ft.Text('ООО «ЭЛЕКТРОКОННЕКТ» — СДЭК', size=18, weight=ft.FontWeight.BOLD, color=th()["text_primary"])
     header_subtitle = ft.Text(
-        "ИНН 5408154542 • Очередь заказов • Всегда в ПВЗ • Автопечать 3 копий",
+        "ИНН 5408154542 • Параллельно / Очередь • Всегда в ПВЗ • Автопечать 3 копий",
         size=12,
         weight=_w_sub(th()),
         color=th()["text_secondary"],
@@ -1666,7 +1755,7 @@ def main(page: ft.Page):
         border_radius=12,
         padding=12,
         border=ft.border.all(1, "#10b981"),
-        content=ft.Column([ft.Row([btn_run, queue_badge], spacing=10), log_container], spacing=8),
+        content=ft.Column([ft.Row([btn_run, btn_queue_toggle, queue_badge], spacing=10), log_container], spacing=8),
     )
 
     order_tab = ft.Column(expand=True, spacing=10, controls=[scrollable_form, pinned_footer])
@@ -1712,119 +1801,120 @@ def main(page: ft.Page):
     )
 
     def refresh_tracks(_=None):
-        t = th()
-        hist = load_history()
-        tracks_list.controls.clear()
+        with ui_lock:
+            t = th()
+            hist = load_history()
+            tracks_list.controls.clear()
 
-        grouped: dict[str, list[dict]] = {}
-        for h in hist:
-            day_k = _entry_day_key(h)
-            grouped.setdefault(day_k, []).append(h)
+            grouped: dict[str, list[dict]] = {}
+            for h in hist:
+                day_k = _entry_day_key(h)
+                grouped.setdefault(day_k, []).append(h)
 
-        def _parse_day(ds: str):
-            try:
-                return datetime.datetime.strptime(ds, "%d.%m.%Y").date()
-            except Exception:
-                return datetime.date.min
+            def _parse_day(ds: str):
+                try:
+                    return datetime.datetime.strptime(ds, "%d.%m.%Y").date()
+                except Exception:
+                    return datetime.date.min
 
-        sorted_days = sorted(grouped.keys(), key=_parse_day, reverse=True)
-        all_lines: list[str] = []
-        total_cnt = 0
+            sorted_days = sorted(grouped.keys(), key=_parse_day, reverse=True)
+            all_lines: list[str] = []
+            total_cnt = 0
 
-        for day_k in sorted_days:
-            items = grouped[day_k]
-            day_lines = [_format_track_line(it) for it in items if _format_track_line(it)]
-            if not day_lines:
-                continue
-            total_cnt += len(day_lines)
-            all_lines.extend(day_lines)
+            for day_k in sorted_days:
+                items = grouped[day_k]
+                day_lines = [_format_track_line(it) for it in items if _format_track_line(it)]
+                if not day_lines:
+                    continue
+                total_cnt += len(day_lines)
+                all_lines.extend(day_lines)
 
-            rows_ui = []
-            for line in day_lines:
-                rows_ui.append(
-                    ft.Row(
-                        [
-                            ft.Text(
-                                line,
-                                size=15,
-                                weight=ft.FontWeight.BOLD,
-                                color=t["text_primary"],
-                                selectable=True,
-                                expand=True,
-                            ),
-                            ft.IconButton(
-                                icon=ft.icons.CONTENT_COPY,
-                                icon_size=17,
-                                icon_color=t["text_secondary"],
-                                tooltip="Копировать строку",
-                                on_click=lambda e, ln=line: copy_to_clipboard(ln, f"Скопировано: {ln}"),
-                            ),
-                        ],
-                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                    )
-                )
-
-            day_text_blob = "\n".join(day_lines)
-            day_card = ft.Container(
-                bgcolor=t["card_bg"],
-                border=ft.border.all(1, t["border"]),
-                border_radius=12,
-                padding=ft.padding.symmetric(horizontal=16, vertical=14),
-                content=ft.Column(
-                    [
+                rows_ui = []
+                for line in day_lines:
+                    rows_ui.append(
                         ft.Row(
                             [
-                                ft.Icon(ft.icons.CALENDAR_TODAY, size=15, color="#10b981"),
                                 ft.Text(
-                                    _format_day_title(day_k, len(day_lines)),
+                                    line,
                                     size=15,
                                     weight=ft.FontWeight.BOLD,
                                     color=t["text_primary"],
+                                    selectable=True,
                                     expand=True,
                                 ),
-                                ft.ElevatedButton(
-                                    "КОПИРОВАТЬ ВСЁ ЗА ДЕНЬ",
+                                ft.IconButton(
                                     icon=ft.icons.CONTENT_COPY,
-                                    bgcolor="#10b981",
-                                    color="#052e16",
-                                    height=34,
-                                    style=ft.ButtonStyle(
-                                        shape=ft.RoundedRectangleBorder(radius=20),
-                                        text_style=ft.TextStyle(weight=ft.FontWeight.BOLD, size=12),
-                                    ),
-                                    on_click=lambda e, blob=day_text_blob, dk=day_k, n=len(day_lines): copy_to_clipboard(
-                                        blob, f"Скопировано за {dk} ({n} шт.)"
-                                    ),
+                                    icon_size=17,
+                                    icon_color=t["text_secondary"],
+                                    tooltip="Копировать строку",
+                                    on_click=lambda e, ln=line: copy_to_clipboard(ln, f"Скопировано: {ln}"),
                                 ),
                             ],
-                            spacing=8,
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                             vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                        ),
-                        ft.Divider(height=1, color=t["border"]),
-                        ft.Column(rows_ui, spacing=4),
-                    ],
-                    spacing=10,
-                ),
-            )
-            tracks_list.controls.append(day_card)
+                        )
+                    )
 
-        tracks_all_lines_ref["lines"] = all_lines
-        tracks_title.value = f"Треки ООО «ЭЛЕКТРОконнект» ({total_cnt})"
-
-        if total_cnt == 0:
-            tracks_list.controls.append(
-                ft.Container(
-                    padding=20,
-                    content=ft.Text(
-                        "Пока нет оформленных отправлений. После создания заказа трек-номер появится здесь автоматически.",
-                        size=14,
-                        weight=_w_sub(t),
-                        color=t["text_secondary"],
+                day_text_blob = "\n".join(day_lines)
+                day_card = ft.Container(
+                    bgcolor=t["card_bg"],
+                    border=ft.border.all(1, t["border"]),
+                    border_radius=12,
+                    padding=ft.padding.symmetric(horizontal=16, vertical=14),
+                    content=ft.Column(
+                        [
+                            ft.Row(
+                                [
+                                    ft.Icon(ft.icons.CALENDAR_TODAY, size=15, color="#10b981"),
+                                    ft.Text(
+                                        _format_day_title(day_k, len(day_lines)),
+                                        size=15,
+                                        weight=ft.FontWeight.BOLD,
+                                        color=t["text_primary"],
+                                        expand=True,
+                                    ),
+                                    ft.ElevatedButton(
+                                        "КОПИРОВАТЬ ВСЁ ЗА ДЕНЬ",
+                                        icon=ft.icons.CONTENT_COPY,
+                                        bgcolor="#10b981",
+                                        color="#052e16",
+                                        height=34,
+                                        style=ft.ButtonStyle(
+                                            shape=ft.RoundedRectangleBorder(radius=20),
+                                            text_style=ft.TextStyle(weight=ft.FontWeight.BOLD, size=12),
+                                        ),
+                                        on_click=lambda e, blob=day_text_blob, dk=day_k, n=len(day_lines): copy_to_clipboard(
+                                            blob, f"Скопировано за {dk} ({n} шт.)"
+                                        ),
+                                    ),
+                                ],
+                                spacing=8,
+                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            ),
+                            ft.Divider(height=1, color=t["border"]),
+                            ft.Column(rows_ui, spacing=4),
+                        ],
+                        spacing=10,
                     ),
                 )
-            )
-        page.update()
+                tracks_list.controls.append(day_card)
+
+            tracks_all_lines_ref["lines"] = all_lines
+            tracks_title.value = f"Треки ООО «ЭЛЕКТРОконнект» ({total_cnt})"
+
+            if total_cnt == 0:
+                tracks_list.controls.append(
+                    ft.Container(
+                        padding=20,
+                        content=ft.Text(
+                            "Пока нет оформленных отправлений. После создания заказа трек-номер появится здесь автоматически.",
+                            size=14,
+                            weight=_w_sub(t),
+                            color=t["text_secondary"],
+                        ),
+                    )
+                )
+            page.update()
 
     tracks_divider = ft.Divider(height=1, color=th()["border"])
     themed_dividers.append(tracks_divider)
@@ -1872,55 +1962,56 @@ def main(page: ft.Page):
     )
 
     def refresh_history():
-        t = th()
-        history_list.controls.clear()
-        items = load_history()
-        if not items:
-            history_list.controls.append(
-                ft.Container(
-                    padding=20,
-                    content=ft.Text(
-                        "История пуста.",
-                        size=14,
-                        weight=_w_sub(t),
-                        color=t["text_secondary"],
-                    ),
+        with ui_lock:
+            t = th()
+            history_list.controls.clear()
+            items = load_history()
+            if not items:
+                history_list.controls.append(
+                    ft.Container(
+                        padding=20,
+                        content=ft.Text(
+                            "История пуста.",
+                            size=14,
+                            weight=_w_sub(t),
+                            color=t["text_secondary"],
+                        ),
+                    )
                 )
-            )
-            return
+                return
 
-        for h in items:
-            track_part = f"Трек: {h['track']} • " if h.get("track") else ""
-            history_list.controls.append(
-                ft.Container(
-                    bgcolor=t["card_bg"],
-                    border=ft.border.all(1, t["border"]),
-                    border_radius=10,
-                    padding=14,
-                    content=ft.Row(
-                        [
-                            ft.Column(
-                                [
-                                    ft.Text(h.get("recipient", ""), size=15, weight=ft.FontWeight.BOLD, color=t["text_primary"]),
-                                    ft.Text(
-                                        f"{track_part}{h.get('city_to', '')} • ПВЗ: {h.get('pvz', '')} • Забор: {h.get('date', '')}",
-                                        size=13,
-                                        weight=_w_sub(t),
-                                        color=t["text_secondary"],
-                                    ),
-                                ],
-                                spacing=3,
-                                expand=True,
-                            ),
-                            ft.Text(h.get("created_at", ""), size=12, weight=_w_sub(t), color=t["text_secondary"]),
-                            ft.Icon(
-                                ft.icons.PRINT if h.get("printed") else ft.icons.WARNING,
-                                color="#10b981" if h.get("printed") else "#f59e0b",
-                            ),
-                        ]
-                    ),
+            for h in items:
+                track_part = f"Трек: {h['track']} • " if h.get("track") else ""
+                history_list.controls.append(
+                    ft.Container(
+                        bgcolor=t["card_bg"],
+                        border=ft.border.all(1, t["border"]),
+                        border_radius=10,
+                        padding=14,
+                        content=ft.Row(
+                            [
+                                ft.Column(
+                                    [
+                                        ft.Text(h.get("recipient", ""), size=15, weight=ft.FontWeight.BOLD, color=t["text_primary"]),
+                                        ft.Text(
+                                            f"{track_part}{h.get('city_to', '')} • ПВЗ: {h.get('pvz', '')} • Забор: {h.get('date', '')}",
+                                            size=13,
+                                            weight=_w_sub(t),
+                                            color=t["text_secondary"],
+                                        ),
+                                    ],
+                                    spacing=3,
+                                    expand=True,
+                                ),
+                                ft.Text(h.get("created_at", ""), size=12, weight=_w_sub(t), color=t["text_secondary"]),
+                                ft.Icon(
+                                    ft.icons.PRINT if h.get("printed") else ft.icons.WARNING,
+                                    color="#10b981" if h.get("printed") else "#f59e0b",
+                                ),
+                            ]
+                        ),
+                    )
                 )
-            )
 
     history_divider = ft.Divider(height=1, color=th()["border"])
     themed_dividers.append(history_divider)
