@@ -1,6 +1,8 @@
 import datetime
+import json
 import os
 import re
+import threading
 import time
 from typing import Callable
 from playwright.sync_api import sync_playwright, Page
@@ -9,27 +11,106 @@ from printer import print_pdf_silent
 
 CDEK_URL = "https://lk.cdek.ru/"
 PROFILE_DIR = os.path.join(get_app_dir(), "cdek_profile")
+COOKIES_FILE = os.path.join(get_app_dir(), "cdek_cookies.json")
+
 _OCR_INSTANCE = None
+_OCR_LOCK = threading.Lock()
+_SLOT_LOCK = threading.Lock()
+_BUSY_SLOTS: set[int] = set()
+_COOKIES_LOCK = threading.Lock()
+_PRINT_LOCK = threading.Lock()
+_HISTORY_LOCK = threading.Lock()
+_TRACK_LOCK = threading.Lock()
+_CLAIMED_TRACKS: dict[str, float] = {}
+
+
+def _acquire_profile_slot() -> tuple[int, str]:
+    """
+    Выделяет свободный слот профиля браузера для параллельных окон:
+    слот 1 использует основной cdek_profile, слоты 2, 3... — cdek_profile_2, cdek_profile_3...
+    """
+    with _SLOT_LOCK:
+        slot = 1
+        while slot in _BUSY_SLOTS:
+            slot += 1
+        _BUSY_SLOTS.add(slot)
+    profile_path = PROFILE_DIR if slot == 1 else f"{PROFILE_DIR}_{slot}"
+    os.makedirs(profile_path, exist_ok=True)
+    return slot, profile_path
+
+
+def _release_profile_slot(slot: int) -> None:
+    with _SLOT_LOCK:
+        _BUSY_SLOTS.discard(slot)
+
+
+def _save_shared_cookies(context) -> None:
+    """Сохраняет cookies авторизованной сессии для подхвата параллельными окнами."""
+    try:
+        cookies = context.cookies()
+        if not cookies:
+            return
+        with _COOKIES_LOCK:
+            with open(COOKIES_FILE, "w", encoding="utf-8") as f:
+                json.dump(cookies, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def _seed_shared_cookies(context) -> None:
+    """Подгружает общие cookies в дополнительное окно, чтобы ускорить вход."""
+    try:
+        with _COOKIES_LOCK:
+            if not os.path.isfile(COOKIES_FILE):
+                return
+            with open(COOKIES_FILE, "r", encoding="utf-8") as f:
+                raw_cookies = json.load(f)
+        if not isinstance(raw_cookies, list) or not raw_cookies:
+            return
+        cleaned = []
+        for c in raw_cookies:
+            if not isinstance(c, dict) or not c.get("name") or not c.get("domain"):
+                continue
+            item = {
+                "name": str(c["name"]),
+                "value": str(c.get("value", "")),
+                "domain": str(c["domain"]),
+                "path": str(c.get("path", "/")),
+            }
+            if isinstance(c.get("expires"), (int, float)) and c["expires"] > 0:
+                item["expires"] = c["expires"]
+            if isinstance(c.get("httpOnly"), bool):
+                item["httpOnly"] = c["httpOnly"]
+            if isinstance(c.get("secure"), bool):
+                item["secure"] = c["secure"]
+            if c.get("sameSite") in ("Strict", "Lax", "None"):
+                item["sameSite"] = c["sameSite"]
+            cleaned.append(item)
+        if cleaned:
+            context.add_cookies(cleaned)
+    except Exception:
+        pass
 
 
 def _get_captcha_ocr(log: Callable[[str], None]):
-    """Лениво инициализирует локальную нейросеть ddddocr для распознавания капчи."""
+    """Потокобезопасно инициализирует локальную нейросеть ddddocr для распознавания капчи."""
     global _OCR_INSTANCE
-    if _OCR_INSTANCE is not None:
-        return _OCR_INSTANCE
-    try:
-        from PIL import Image
-        if not hasattr(Image, "ANTIALIAS"):
-            Image.ANTIALIAS = Image.Resampling.LANCZOS
-    except Exception:
-        pass
-    try:
-        import ddddocr
-        _OCR_INSTANCE = ddddocr.DdddOcr(show_ad=False)
-        return _OCR_INSTANCE
-    except Exception as e:
-        log(f"[ВНИМАНИЕ] Не удалось загрузить автокапчу ddddocr: {e}")
-        return None
+    with _OCR_LOCK:
+        if _OCR_INSTANCE is not None:
+            return _OCR_INSTANCE
+        try:
+            from PIL import Image
+            if not hasattr(Image, "ANTIALIAS"):
+                Image.ANTIALIAS = Image.Resampling.LANCZOS
+        except Exception:
+            pass
+        try:
+            import ddddocr
+            _OCR_INSTANCE = ddddocr.DdddOcr(show_ad=False)
+            return _OCR_INSTANCE
+        except Exception as e:
+            log(f"[ВНИМАНИЕ] Не удалось загрузить автокапчу ddddocr: {e}")
+            return None
 
 
 def _capture_captcha_png(page: Page, captcha_input, log: Callable[[str], None]) -> tuple[bytes | None, dict | None]:
@@ -937,11 +1018,19 @@ def _fill_order_comment(page: Page, comment: str, log: Callable[[str], None]) ->
     return False
 
 
-def _download_waybill_from_order_list(page: Page, context, copies: int, log: Callable[[str], None]) -> tuple[str | None, str]:
+def _download_waybill_from_order_list(
+    page: Page,
+    context,
+    copies: int,
+    log: Callable[[str], None],
+    city_to: str = "",
+    slot_id: int = 1,
+) -> tuple[str | None, str]:
     """
-    Переходит в Список заказов -> считывает трек-номер последнего заказа ->
-    три точки -> Распечатать документы -> Накладная (3 копии) -> РАСПЕЧАТАТЬ ->
-    перехватывает PDF из открывшейся вкладки и сохраняет на диск для SumatraPDF.
+    Переходит в Список заказов -> считывает трек-номер последнего созданного заказа
+    (с защитой от дублирования при одновременных окнах) -> три точки ->
+    Распечатать документы -> Накладная (3 копии) -> РАСПЕЧАТАТЬ ->
+    перехватывает PDF и сохраняет на диск для SumatraPDF.
     """
     log("14. Перехожу в «Список заказов» для печати накладной (3 копии)...")
     try:
@@ -958,18 +1047,48 @@ def _download_waybill_from_order_list(page: Page, context, copies: int, log: Cal
         pass
     page.wait_for_timeout(1200)
 
-    log("-> Нажимаю три точки у последнего созданного заказа...")
+    city_short = re.sub(r"\s+", " ", (city_to or "").split(",")[0].lower().replace("ё", "е")).strip()
+
+    log("-> Нажимаю три точки у созданного заказа...")
     clicked_dots = False
     track_number = ""
-    try:
-        res = page.evaluate(
-            """() => {
-                const rows = Array.from(document.querySelectorAll('tbody tr, [class*="order-row" i], [class*="table-row" i]'))
-                    .filter(r => r.offsetParent !== null && /\\d{8,}/.test(r.innerText || ''));
-                if (rows.length > 0) {
-                    const row = rows[0];
-                    const m = (row.innerText || '').match(/\\b(\\d{8,12})\\b/);
-                    const track = m ? m[1] : '';
+
+    with _TRACK_LOCK:
+        now_ts = time.time()
+        expired = [k for k, ts in _CLAIMED_TRACKS.items() if now_ts - ts > 180]
+        for k in expired:
+            _CLAIMED_TRACKS.pop(k, None)
+        claimed_list = list(_CLAIMED_TRACKS.keys())
+
+        try:
+            res = page.evaluate(
+                """({cityShort, claimedTracks}) => {
+                    const norm = (s) => (s || '').toLowerCase().replace(/ё/g, 'е').replace(/\\s+/g, ' ').trim();
+                    const claimed = new Set(claimedTracks || []);
+                    const rows = Array.from(document.querySelectorAll('tbody tr, [class*="order-row" i], [class*="table-row" i]'))
+                        .filter(r => r.offsetParent !== null && /\\d{8,}/.test(r.innerText || ''));
+                    if (rows.length === 0) return {clicked: false, track: ''};
+
+                    const parsed = rows.slice(0, 12).map((row, idx) => {
+                        const raw = row.innerText || '';
+                        const low = norm(raw);
+                        const m = raw.match(/\\b(\\d{8,12})\\b/);
+                        const track = m ? m[1] : '';
+                        const isCreated = low.includes('создан');
+                        const hasCity = cityShort ? low.includes(cityShort) : false;
+                        const isUnclaimed = !track || !claimed.has(track);
+                        return {row, track, isCreated, hasCity, isUnclaimed, idx};
+                    });
+
+                    let target =
+                        parsed.find(r => r.isUnclaimed && r.isCreated && r.hasCity) ||
+                        parsed.find(r => r.isUnclaimed && r.isCreated) ||
+                        parsed.find(r => r.isUnclaimed && r.hasCity) ||
+                        parsed.find(r => r.isUnclaimed) ||
+                        parsed[0];
+
+                    const row = target.row;
+                    const track = target.track;
                     const btns = Array.from(row.querySelectorAll('button, [role="button"], svg, [class*="menu" i], [class*="more" i], [class*="dots" i]'))
                         .filter(el => el.offsetParent !== null);
                     if (btns.length > 0) {
@@ -987,15 +1106,16 @@ def _download_waybill_from_order_list(page: Page, context, copies: int, log: Cal
                         return {clicked: true, track: track};
                     }
                     return {clicked: false, track: track};
-                }
-                return {clicked: false, track: ''};
-            }"""
-        )
-        if isinstance(res, dict):
-            clicked_dots = bool(res.get("clicked"))
-            track_number = str(res.get("track") or "").strip()
-    except Exception:
-        clicked_dots = False
+                }""",
+                {"cityShort": city_short, "claimedTracks": claimed_list},
+            )
+            if isinstance(res, dict):
+                clicked_dots = bool(res.get("clicked"))
+                track_number = str(res.get("track") or "").strip()
+                if track_number:
+                    _CLAIMED_TRACKS[track_number] = time.time()
+        except Exception:
+            clicked_dots = False
 
     if track_number:
         log(f"-> Трек-номер заказа: {track_number}")
@@ -1048,7 +1168,7 @@ def _download_waybill_from_order_list(page: Page, context, copies: int, log: Cal
         resp = context.request.get(pdf_url, timeout=30000)
         if resp.ok:
             body = resp.body()
-            filename = f"cdek_waybill_{int(time.time())}.pdf"
+            filename = f"cdek_waybill_{int(time.time())}_w{slot_id}.pdf"
             pdf_path = os.path.join(DOWNLOADS_DIR, filename)
             with open(pdf_path, "wb") as f:
                 f.write(body)
@@ -1330,7 +1450,8 @@ def _perform_login(page: Page, login: str, password: str, log: Callable[[str], N
             continue
 
         try:
-            raw_code = str(ocr.classification(img_bytes) or "").strip()
+            with _OCR_LOCK:
+                raw_code = str(ocr.classification(img_bytes) or "").strip()
             code = re.sub(r"[^a-zA-Z0-9]", "", raw_code)
         except Exception as e:
             log(f"-> Ошибка чтения капчи (попытка {attempt}): {e}")
@@ -1472,14 +1593,12 @@ def _fill_city_field(
                         const raw = (el.innerText || el.textContent || '').trim();
                         if (!raw || raw.length > 160) continue;
 
-                        // Пропускаем общий контейнер списка, в котором склеены 2+ строки через перенос
                         const lines = raw.split(/\\r?\\n/).map(l => l.trim()).filter(Boolean);
                         if (lines.length > 1) continue;
 
                         const txt = norm(raw);
                         if (!txt.includes(cityNorm)) continue;
 
-                        // Пропускаем обёртку, если внутри неё уже есть более глубокая строка с тем же текстом или с запятой
                         const hasBetterDescendant = Array.from(el.querySelectorAll('*')).some(c => {
                             if (!isVis(c)) return false;
                             const ct = norm(c.innerText || c.textContent || '');
@@ -1514,7 +1633,6 @@ def _fill_city_field(
                         return {found: false, count: 0, region_matched: false, text: '', cx: 0, cy: 0};
                     }
 
-                    // Убираем дубликаты по тексту — оставляем самый глубокий/точный элемент (строку, а не обёртку)
                     const byText = new Map();
                     for (const c of candidates) {
                         const prev = byText.get(c.raw);
@@ -1569,7 +1687,6 @@ def _fill_city_field(
                     log(f"-> Выбран город: {selected}")
                 return True
 
-            # Повторный клик с задержкой mousedown -> mouseup
             page.mouse.move(cx, cy)
             page.mouse.down()
             page.wait_for_timeout(80)
@@ -1582,7 +1699,6 @@ def _fill_city_field(
                 return True
         return False
 
-    # Попытка 1: вводим название города и выбираем точное совпадение
     if not _fill_locator(inp, city_short):
         return False
     page.wait_for_timeout(1500)
@@ -1591,7 +1707,6 @@ def _fill_city_field(
         if _pick_and_verify(require_region=True):
             return True
 
-        # Попытка 2: вводим «Город, Область» (если нужный регион не влез в первые подсказки)
         if region_raw:
             combo = f"{city_short}, {region_raw}"
             if _fill_locator(inp, combo):
@@ -1607,7 +1722,6 @@ def _fill_city_field(
     if _pick_and_verify(require_region=False):
         return True
 
-    # Резерв: клавиши стрелка вниз + Enter по активному полю
     try:
         inp.click()
         page.wait_for_timeout(250)
@@ -1627,244 +1741,266 @@ def run_cdek_order(order: dict, log: Callable[[str], None]) -> None:
     login = order.get("login", "").strip()
     password = order.get("password", "").strip()
 
-    pickup_date, time_from, time_to = _resolve_pickup_slot(
-        order.get("pickup_date", ""),
-        order.get("time_from", "12:00"),
-        order.get("time_to", "15:00"),
-        log,
-    )
+    slot_id, profile_path = _acquire_profile_slot()
 
-    os.makedirs(PROFILE_DIR, exist_ok=True)
+    def wlog(msg: str) -> None:
+        log(f"[Окно {slot_id}] {msg}" if slot_id > 1 else msg)
 
-    with sync_playwright() as p:
-        log("1. Запускаю браузер (сохранение сессии включено, геолокация отключена)...")
-        launch_args = [
-            "--disable-blink-features=AutomationControlled",
-            "--disable-infobars",
-            "--no-sandbox",
-            "--deny-permission-prompts",
-        ]
-        ctx_kwargs = dict(
-            user_data_dir=PROFILE_DIR,
-            headless=False,
-            slow_mo=80,
-            args=launch_args,
-            viewport={"width": 1366, "height": 860},
-            accept_downloads=True,
-            permissions=[],
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/124.0.0.0 Safari/537.36"
-            ),
+    try:
+        pickup_date, time_from, time_to = _resolve_pickup_slot(
+            order.get("pickup_date", ""),
+            order.get("time_from", "12:00"),
+            order.get("time_to", "15:00"),
+            wlog,
         )
-        try:
-            context = p.chromium.launch_persistent_context(channel="chrome", **ctx_kwargs)
-        except Exception:
-            context = p.chromium.launch_persistent_context(**ctx_kwargs)
 
-        context.add_init_script(
-            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
-        )
-        page = context.pages[0] if context.pages else context.new_page()
+        offset = ((slot_id - 1) % 5) * 45
 
-        try:
-            # --- ШАГ 1: ВХОД (автопропуск по сессии или автокапча) ---
-            log("2. Открываю lk.cdek.ru...")
-            page.goto(CDEK_URL, wait_until="domcontentloaded", timeout=60000)
-            page.wait_for_timeout(2000)
-
-            if _is_cabinet_loaded(page):
-                log("-> Сессия активна — вход выполнен автоматически без капчи!")
-                _dismiss_popups_once(page, log)
-            else:
-                _perform_login(page, login, password, log)
-                if not _wait_for_cabinet_loaded(page, log, timeout_sec=180):
-                    raise RuntimeError("Не удалось дождаться входа в личный кабинет СДЭК.")
-
-            # --- ШАГ 2: КЛИК «Новый заказ» + автовозврат на старый дизайн ---
-            log("3. Открываю «Новый заказ»...")
-            opened_new_order = False
-            for _ in range(5):
-                _dismiss_popups_once(page, log)
-                if _ensure_old_design(page, log):
-                    page.wait_for_timeout(1500)
-
-                try:
-                    if page.get_by_text("О заказе", exact=False).first.is_visible(timeout=500):
-                        opened_new_order = True
-                        break
-                except Exception:
-                    pass
-
-                clicked = False
-                for selector in (
-                    "a:has-text('Новый заказ')",
-                    "button:has-text('НОВЫЙ ЗАКАЗ')",
-                    "text=Новый заказ",
-                    "text=НОВЫЙ ЗАКАЗ",
-                ):
-                    try:
-                        loc = page.locator(selector).first
-                        if loc.is_visible(timeout=1500):
-                            loc.click(force=True, timeout=3000)
-                            clicked = True
-                            break
-                    except Exception:
-                        continue
-
-                if clicked:
-                    page.wait_for_timeout(1500)
-                    _ensure_old_design(page, log)
-                    try:
-                        page.wait_for_selector("text=О заказе", timeout=6000)
-                        opened_new_order = True
-                        break
-                    except Exception:
-                        pass
-                page.wait_for_timeout(800)
-
-            if not opened_new_order:
-                _ensure_old_design(page, log)
-                page.wait_for_selector("text=О заказе", timeout=25000)
-
-            page.wait_for_timeout(1500)
-
-            # --- ШАГ 3: БЛОК «О ЗАКАЗЕ» ---
-            log("4. Заполняю блок «О заказе» (Отправитель: Москва -> Город получателя)...")
-            _click_in_section(page, "О заказе", order.get("role", "ОТПРАВИТЕЛЕМ"))
-            _click_in_section(page, "О заказе", order.get("payer", "ПО ДОГОВОРУ"))
-            page.wait_for_timeout(400)
-
-            _fill_city_field(page, "Город отправителя", "Москва", use_moscow_quicklink=True, log=log)
-            if order.get("city_to"):
-                _fill_city_field(page, "Город получателя", order["city_to"], use_moscow_quicklink=False, log=log)
-
-            # --- ШАГ 4: БЛОК «ОТПРАВИТЕЛЬ» ---
-            log("5. Заполняю контактное лицо отправителя (Крылова)...")
-            _fill_after_label(page, "ФИО", order.get("sender_fio", "Крылова Людмила Борисовна"), section_title="Отправитель")
-            _close_autocomplete(page)
-            _fill_phone_in_section(page, "Отправитель", order.get("sender_phone", "+7 916 195 36 94"))
-
-            # --- ШАГ 5: БЛОК «ПОЛУЧАТЕЛЬ» ---
-            log("6. Заполняю блок «Получатель»...")
-            rec_type = order.get("recipient_type", "ФИЗ. ЛИЦО")
-            _click_in_section(page, "Получатель", rec_type)
-            page.wait_for_timeout(500)
-
-            rec_company = (order.get("recipient_company") or "").strip()
-            rec_fio = (order.get("recipient_fio") or "").strip()
-
-            if rec_type == "ЮР. ЛИЦО":
-                company_val = rec_company or rec_fio
-                fio_val = rec_fio or rec_company
-                _fill_after_label(page, "Наименование", company_val, section_title="Получатель")
-                _close_autocomplete(page)
-                _fill_after_label(page, "ФИО", fio_val, section_title="Получатель")
-                _close_autocomplete(page)
-            else:
-                _fill_after_label(page, "ФИО", rec_fio or rec_company, section_title="Получатель")
-                _close_autocomplete(page)
-
-            _fill_phone_in_section(page, "Получатель", order.get("recipient_phone", ""))
-            if order.get("recipient_email"):
-                _fill_after_label(page, "Электронная почта", order["recipient_email"], section_title="Получатель")
-
-            # --- ШАГ 6: БЛОК «ТОВАРЫ» ---
-            log("7. Заполняю товары (вес, габариты, описание груза)...")
-            _fill_after_label(page, "Вес", order.get("weight", "0.5"), section_title="Товары")
-            _fill_after_label(page, "Длина", order.get("length", "10"), section_title="Товары")
-            _fill_after_label(page, "Ширина", order.get("width", "5"), section_title="Товары")
-            _fill_after_label(page, "Высота", order.get("height", "2"), section_title="Товары")
-            _fill_cargo_description(page, order.get("description", "ПЛАТЫ"), log)
-
-            log("-> Опускаюсь вниз и жду загрузку тарифов...")
-            page.evaluate("window.scrollBy(0, 500)")
+        with sync_playwright() as p:
+            wlog(f"1. Запускаю браузер (окно #{slot_id}, сохранение сессии включено, геолокация отключена)...")
+            launch_args = [
+                "--disable-blink-features=AutomationControlled",
+                "--disable-infobars",
+                "--no-sandbox",
+                "--deny-permission-prompts",
+                f"--window-position={40 + offset},{30 + offset}",
+            ]
+            ctx_kwargs = dict(
+                user_data_dir=profile_path,
+                headless=False,
+                slow_mo=80,
+                args=launch_args,
+                viewport={"width": 1366, "height": 860},
+                accept_downloads=True,
+                permissions=[],
+                user_agent=(
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/124.0.0.0 Safari/537.36"
+                ),
+            )
             try:
-                page.wait_for_selector("text=Тарифы", timeout=15000)
+                context = p.chromium.launch_persistent_context(channel="chrome", **ctx_kwargs)
             except Exception:
+                context = p.chromium.launch_persistent_context(**ctx_kwargs)
+
+            context.add_init_script(
+                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
+            )
+            if slot_id > 1:
+                _seed_shared_cookies(context)
+            page = context.pages[0] if context.pages else context.new_page()
+
+            try:
+                # --- ШАГ 1: ВХОД (автопропуск по сессии или автокапча) ---
+                wlog("2. Открываю lk.cdek.ru...")
+                page.goto(CDEK_URL, wait_until="domcontentloaded", timeout=60000)
                 page.wait_for_timeout(2000)
 
-            # --- ШАГ 7: БЛОК «ТАРИФЫ» (ЖЁСТКО: КУРЬЕР ЗАБЕРЁТ ПО АДРЕСУ -> В ПВЗ) ---
-            _select_tariff_door_to_pvz(page, order.get("tariff", "Экспресс дверь-склад"), log)
+                if _is_cabinet_loaded(page):
+                    wlog("-> Сессия активна — вход выполнен автоматически без капчи!")
+                    _dismiss_popups_once(page, wlog)
+                    _save_shared_cookies(context)
+                else:
+                    _perform_login(page, login, password, wlog)
+                    if not _wait_for_cabinet_loaded(page, wlog, timeout_sec=180):
+                        raise RuntimeError("Не удалось дождаться входа в личный кабинет СДЭК.")
+                    _save_shared_cookies(context)
 
-            # --- ШАГ 8: ДОПОЛНИТЕЛЬНЫЕ УСЛУГИ ---
-            if order.get("use_insurance") and order.get("declared_value"):
-                log(f"9. Указываю объявленную стоимость ({order['declared_value']})...")
-                _fill_declared_value(page, order["declared_value"], log)
+                # --- ШАГ 2: КЛИК «Новый заказ» + автовозврат на старый дизайн ---
+                wlog("3. Открываю «Новый заказ»...")
+                opened_new_order = False
+                for _ in range(5):
+                    _dismiss_popups_once(page, wlog)
+                    if _ensure_old_design(page, wlog):
+                        page.wait_for_timeout(1500)
 
-            # --- ШАГ 9: ИНФОРМАЦИЯ ОБ ОТПРАВЛЕНИИ ---
-            log(f"10. Заполняю адрес, дату ({pickup_date}) и время забора ({time_from}-{time_to})...")
-            _fill_after_label(
-                page,
-                "Адрес",
-                order.get("pickup_address", "Сущёвская, 21, офис 426"),
-                section_title="Информация об отправлении",
-            )
-            if order.get("courier_comment"):
+                    try:
+                        if page.get_by_text("О заказе", exact=False).first.is_visible(timeout=500):
+                            opened_new_order = True
+                            break
+                    except Exception:
+                        pass
+
+                    clicked = False
+                    for selector in (
+                        "a:has-text('Новый заказ')",
+                        "button:has-text('НОВЫЙ ЗАКАЗ')",
+                        "text=Новый заказ",
+                        "text=НОВЫЙ ЗАКАЗ",
+                    ):
+                        try:
+                            loc = page.locator(selector).first
+                            if loc.is_visible(timeout=1500):
+                                loc.click(force=True, timeout=3000)
+                                clicked = True
+                                break
+                        except Exception:
+                            continue
+
+                    if clicked:
+                        page.wait_for_timeout(1500)
+                        _ensure_old_design(page, wlog)
+                        try:
+                            page.wait_for_selector("text=О заказе", timeout=6000)
+                            opened_new_order = True
+                            break
+                        except Exception:
+                            pass
+                    page.wait_for_timeout(800)
+
+                if not opened_new_order:
+                    _ensure_old_design(page, wlog)
+                    page.wait_for_selector("text=О заказе", timeout=25000)
+
+                page.wait_for_timeout(1500)
+
+                # --- ШАГ 3: БЛОК «О ЗАКАЗЕ» ---
+                wlog("4. Заполняю блок «О заказе» (Отправитель: Москва -> Город получателя)...")
+                _click_in_section(page, "О заказе", order.get("role", "ОТПРАВИТЕЛЕМ"))
+                _click_in_section(page, "О заказе", order.get("payer", "ПО ДОГОВОРУ"))
+                page.wait_for_timeout(400)
+
+                _fill_city_field(page, "Город отправителя", "Москва", use_moscow_quicklink=True, log=wlog)
+                if order.get("city_to"):
+                    _fill_city_field(page, "Город получателя", order["city_to"], use_moscow_quicklink=False, log=wlog)
+
+                # --- ШАГ 4: БЛОК «ОТПРАВИТЕЛЬ» ---
+                wlog("5. Заполняю контактное лицо отправителя (Крылова)...")
+                _fill_after_label(page, "ФИО", order.get("sender_fio", "Крылова Людмила Борисовна"), section_title="Отправитель")
+                _close_autocomplete(page)
+                _fill_phone_in_section(page, "Отправитель", order.get("sender_phone", "+7 916 195 36 94"))
+
+                # --- ШАГ 5: БЛОК «ПОЛУЧАТЕЛЬ» ---
+                wlog("6. Заполняю блок «Получатель»...")
+                rec_type = order.get("recipient_type", "ФИЗ. ЛИЦО")
+                _click_in_section(page, "Получатель", rec_type)
+                page.wait_for_timeout(500)
+
+                rec_company = (order.get("recipient_company") or "").strip()
+                rec_fio = (order.get("recipient_fio") or "").strip()
+
+                if rec_type == "ЮР. ЛИЦО":
+                    company_val = rec_company or rec_fio
+                    fio_val = rec_fio or rec_company
+                    _fill_after_label(page, "Наименование", company_val, section_title="Получатель")
+                    _close_autocomplete(page)
+                    _fill_after_label(page, "ФИО", fio_val, section_title="Получатель")
+                    _close_autocomplete(page)
+                else:
+                    _fill_after_label(page, "ФИО", rec_fio or rec_company, section_title="Получатель")
+                    _close_autocomplete(page)
+
+                _fill_phone_in_section(page, "Получатель", order.get("recipient_phone", ""))
+                if order.get("recipient_email"):
+                    _fill_after_label(page, "Электронная почта", order["recipient_email"], section_title="Получатель")
+
+                # --- ШАГ 6: БЛОК «ТОВАРЫ» ---
+                wlog("7. Заполняю товары (вес, габариты, описание груза)...")
+                _fill_after_label(page, "Вес", order.get("weight", "0.5"), section_title="Товары")
+                _fill_after_label(page, "Длина", order.get("length", "10"), section_title="Товары")
+                _fill_after_label(page, "Ширина", order.get("width", "5"), section_title="Товары")
+                _fill_after_label(page, "Высота", order.get("height", "2"), section_title="Товары")
+                _fill_cargo_description(page, order.get("description", "ПЛАТЫ"), wlog)
+
+                wlog("-> Опускаюсь вниз и жду загрузку тарифов...")
+                page.evaluate("window.scrollBy(0, 500)")
+                try:
+                    page.wait_for_selector("text=Тарифы", timeout=15000)
+                except Exception:
+                    page.wait_for_timeout(2000)
+
+                # --- ШАГ 7: БЛОК «ТАРИФЫ» (ЖЁСТКО: КУРЬЕР ЗАБЕРЁТ ПО АДРЕСУ -> В ПВЗ) ---
+                _select_tariff_door_to_pvz(page, order.get("tariff", "Экспресс дверь-склад"), wlog)
+
+                # --- ШАГ 8: ДОПОЛНИТЕЛЬНЫЕ УСЛУГИ ---
+                if order.get("use_insurance") and order.get("declared_value"):
+                    wlog(f"9. Указываю объявленную стоимость ({order['declared_value']})...")
+                    _fill_declared_value(page, order["declared_value"], wlog)
+
+                # --- ШАГ 9: ИНФОРМАЦИЯ ОБ ОТПРАВЛЕНИИ ---
+                wlog(f"10. Заполняю адрес, дату ({pickup_date}) и время забора ({time_from}-{time_to})...")
                 _fill_after_label(
                     page,
-                    "Комментарий для курьера",
-                    order["courier_comment"],
+                    "Адрес",
+                    order.get("pickup_address", "Сущёвская, 21, офис 426"),
                     section_title="Информация об отправлении",
                 )
-            _fill_after_label(
-                page,
-                "Дата и время забора",
-                pickup_date,
-                section_title="Информация об отправлении",
-                press_tab=True,
-            )
-            _select_pickup_time(page, time_from, time_to, log)
-
-            if order.get("need_attorney"):
-                _click_in_section(page, "Информация об отправлении", "Курьеру необходима доверенность", timeout=1500)
-            if order.get("need_id_doc"):
-                _click_in_section(
+                if order.get("courier_comment"):
+                    _fill_after_label(
+                        page,
+                        "Комментарий для курьера",
+                        order["courier_comment"],
+                        section_title="Информация об отправлении",
+                    )
+                _fill_after_label(
                     page,
-                    "Информация об отправлении",
-                    "Курьеру необходим документ удостоверяющий личность",
-                    timeout=1500,
+                    "Дата и время забора",
+                    pickup_date,
+                    section_title="Информация об отправлении",
+                    press_tab=True,
+                )
+                _select_pickup_time(page, time_from, time_to, wlog)
+
+                if order.get("need_attorney"):
+                    _click_in_section(page, "Информация об отправлении", "Курьеру необходима доверенность", timeout=1500)
+                if order.get("need_id_doc"):
+                    _click_in_section(
+                        page,
+                        "Информация об отправлении",
+                        "Курьеру необходим документ удостоверяющий личность",
+                        timeout=1500,
+                    )
+
+                # --- ШАГ 10: ВЫБОР ПВЗ ---
+                pvz_query = (order.get("pvz_code") or order.get("pvz_address") or "").strip()
+                if pvz_query:
+                    _select_pvz_on_cdek(page, order.get("pvz_code", ""), order.get("pvz_address", ""), wlog)
+
+                # --- ШАГ 11: КОММЕНТАРИЙ К ЗАКАЗУ (УПД) ---
+                wlog("12. Заполняю комментарий к заказу...")
+                if order.get("order_comment"):
+                    _fill_order_comment(page, order["order_comment"], wlog)
+
+                # --- ШАГ 12: СОЗДАНИЕ ЗАКАЗА ---
+                wlog("13. Нажимаю «СОЗДАТЬ ЗАКАЗ»...")
+                _safe_click_text(page, "СОЗДАТЬ ЗАКАЗ", timeout=5000)
+                page.wait_for_timeout(5000)
+
+                # --- ШАГ 13: СПИСОК ЗАКАЗОВ -> ТРЕК-НОМЕР -> ТРИ ТОЧКИ -> РАСПЕЧАТАТЬ ДОКУМЕНТЫ (3 КОПИИ) -> SUMATRAPDF ---
+                pdf_path, track_number = _download_waybill_from_order_list(
+                    page,
+                    context,
+                    copies=3,
+                    log=wlog,
+                    city_to=order.get("city_to", ""),
+                    slot_id=slot_id,
                 )
 
-            # --- ШАГ 10: ВЫБОР ПВЗ ---
-            pvz_query = (order.get("pvz_code") or order.get("pvz_address") or "").strip()
-            if pvz_query:
-                _select_pvz_on_cdek(page, order.get("pvz_code", ""), order.get("pvz_address", ""), log)
+                ok = False
+                if pdf_path:
+                    with _PRINT_LOCK:
+                        ok, msg = print_pdf_silent(pdf_path)
+                    wlog(f"-> {msg}")
 
-            # --- ШАГ 11: КОММЕНТАРИЙ К ЗАКАЗУ (УПД) ---
-            log("12. Заполняю комментарий к заказу...")
-            if order.get("order_comment"):
-                _fill_order_comment(page, order["order_comment"], log)
+                if pdf_path or track_number:
+                    with _HISTORY_LOCK:
+                        add_history_entry(
+                            {
+                                "recipient": order.get("recipient_company") or order.get("recipient_fio", ""),
+                                "city_to": order.get("city_to", ""),
+                                "date": pickup_date,
+                                "tariff": order.get("tariff", ""),
+                                "pvz": pvz_query,
+                                "track": track_number,
+                                "pdf": os.path.basename(pdf_path) if pdf_path else "",
+                                "printed": ok,
+                            }
+                        )
 
-            # --- ШАГ 12: СОЗДАНИЕ ЗАКАЗА ---
-            log("13. Нажимаю «СОЗДАТЬ ЗАКАЗ»...")
-            _safe_click_text(page, "СОЗДАТЬ ЗАКАЗ", timeout=5000)
-            page.wait_for_timeout(5000)
-
-            # --- ШАГ 13: СПИСОК ЗАКАЗОВ -> ТРЕК-НОМЕР -> ТРИ ТОЧКИ -> РАСПЕЧАТАТЬ ДОКУМЕНТЫ (3 КОПИИ) -> SUMATRAPDF ---
-            pdf_path, track_number = _download_waybill_from_order_list(page, context, copies=3, log=log)
-
-            ok = False
-            if pdf_path:
-                ok, msg = print_pdf_silent(pdf_path)
-                log(f"-> {msg}")
-
-            if pdf_path or track_number:
-                add_history_entry(
-                    {
-                        "recipient": order.get("recipient_company") or order.get("recipient_fio", ""),
-                        "city_to": order.get("city_to", ""),
-                        "date": pickup_date,
-                        "tariff": order.get("tariff", ""),
-                        "pvz": pvz_query,
-                        "track": track_number,
-                        "pdf": os.path.basename(pdf_path) if pdf_path else "",
-                        "printed": ok,
-                    }
-                )
-
-            log("ГОТОВО! Заказ оформлен и отправлен на печать.")
-            page.wait_for_timeout(3000)
-        finally:
-            context.close()
+                wlog("ГОТОВО! Заказ оформлен и отправлен на печать.")
+                page.wait_for_timeout(3000)
+            finally:
+                context.close()
+    finally:
+        _release_profile_slot(slot_id)
