@@ -6,7 +6,7 @@ import threading
 import time
 from typing import Callable
 from playwright.sync_api import sync_playwright, Page
-from storage import DOWNLOADS_DIR, add_history_entry, get_app_dir
+from storage import DOWNLOADS_DIR, add_history_entry, get_app_dir, load_history
 from printer import print_pdf_silent
 
 CDEK_URL = "https://lk.cdek.ru/"
@@ -90,6 +90,281 @@ def _seed_shared_cookies(context) -> None:
             context.add_cookies(cleaned)
     except Exception:
         pass
+
+
+def _load_known_tracks() -> set[str]:
+    """Возвращает все треки, уже записанные в history.json и занятые в текущей сессии."""
+    tracks: set[str] = set()
+    try:
+        with _HISTORY_LOCK:
+            for item in load_history():
+                if isinstance(item, dict):
+                    tr = str(item.get("track") or "").strip()
+                    if tr:
+                        tracks.add(tr)
+    except Exception:
+        pass
+    with _TRACK_LOCK:
+        now_ts = time.time()
+        expired = [k for k, ts in _CLAIMED_TRACKS.items() if now_ts - ts > 86400]
+        for k in expired:
+            _CLAIMED_TRACKS.pop(k, None)
+        tracks.update(_CLAIMED_TRACKS.keys())
+    return tracks
+
+
+def _read_visible_order_tracks(page: Page) -> set[str]:
+    """Считывает треки, уже видимые на странице «Список заказов» до оформления нового заказа."""
+    try:
+        found = page.evaluate(
+            """() => {
+                const rows = Array.from(document.querySelectorAll('tbody tr, [class*="order-row" i], [class*="table-row" i]'))
+                    .filter(r => r.offsetParent !== null);
+                const out = [];
+                for (const r of rows.slice(0, 25)) {
+                    const m = (r.innerText || '').match(/\\b(\\d{9,12})\\b/);
+                    if (m) out.push(m[1]);
+                }
+                return out;
+            }"""
+        )
+        if isinstance(found, list):
+            return {str(x).strip() for x in found if str(x).strip()}
+    except Exception:
+        pass
+    return set()
+
+
+def _extract_track_from_json(obj, depth: int = 0) -> str:
+    """Извлекает номер созданного заказа СДЭК из JSON-ответа API."""
+    if depth > 6 or obj is None:
+        return ""
+    if isinstance(obj, dict):
+        priority_keys = (
+            "cdeknumber",
+            "cdek_number",
+            "ordernumber",
+            "order_number",
+            "cdekordernumber",
+            "waybillnumber",
+            "tracknumber",
+            "number",
+        )
+        lower_map = {str(k).lower(): v for k, v in obj.items()}
+        for pk in priority_keys:
+            if pk in lower_map and lower_map[pk] is not None:
+                val = str(lower_map[pk]).strip()
+                if re.fullmatch(r"\d{9,12}", val) and val != "5408154542":
+                    if pk == "number" and val.startswith(("79", "89", "7495", "7499")):
+                        continue
+                    return val
+        for v in obj.values():
+            res = _extract_track_from_json(v, depth + 1)
+            if res:
+                return res
+    elif isinstance(obj, list):
+        for item in obj[:10]:
+            res = _extract_track_from_json(item, depth + 1)
+            if res:
+                return res
+    return ""
+
+
+def _read_form_validation_errors(page: Page) -> list[str]:
+    """Собирает видимые ошибки валидации на форме создания заказа СДЭК."""
+    try:
+        errs = page.evaluate(
+            """() => {
+                const els = Array.from(document.querySelectorAll(
+                    '[role="alert"], [class*="error" i], [class*="invalid" i], [class*="danger" i], .ant-form-item-explain-error'
+                ));
+                const seen = new Set();
+                const out = [];
+                for (const el of els) {
+                    if (el.offsetParent === null) continue;
+                    const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                    if (!txt || txt.length < 3 || txt.length > 180) continue;
+                    if (el.children.length > 3) continue;
+                    if (!seen.has(txt)) {
+                        seen.add(txt);
+                        out.push(txt);
+                    }
+                    if (out.length >= 5) break;
+                }
+                return out;
+            }"""
+        )
+        return errs if isinstance(errs, list) else []
+    except Exception:
+        return []
+
+
+def _submit_order_and_verify(
+    page: Page,
+    known_tracks: set[str],
+    log: Callable[[str], None],
+) -> tuple[bool, str]:
+    """
+    Нажимает «СОЗДАТЬ ЗАКАЗ» и проверяет результат:
+    - перехватывает точный трек-номер из ответа СДЭК, если он возвращается;
+    - отлавливает неактивную кнопку, ошибки сервера (4xx/5xx) и новые ошибки валидации на форме,
+      чтобы при сбое сразу остановить заказ и НЕ печатать чужую предыдущую накладную.
+    """
+    captured = {"track": "", "http_err": "", "ok_post": False}
+
+    def on_response(response):
+        try:
+            req = response.request
+            if req.method not in ("POST", "PUT"):
+                return
+            url = (response.url or "").lower()
+            if not any(k in url for k in ("order", "waybill", "delivery", "graphql", "create")):
+                return
+            if any(skip in url for skip in ("history", "tariff", "calc", "pvz", "office", "city", "suggest", "metric", "analytics")):
+                return
+            status = response.status
+            ct = (response.headers.get("content-type") or "").lower()
+            if status >= 400:
+                msg = f"HTTP {status}"
+                if "json" in ct:
+                    try:
+                        body = response.json()
+                        msg = f"HTTP {status}: {str(body)[:180]}"
+                    except Exception:
+                        pass
+                captured["http_err"] = msg
+                return
+            if 200 <= status < 300 and "json" in ct:
+                body = response.json()
+                tr = _extract_track_from_json(body)
+                if tr and tr not in known_tracks:
+                    captured["track"] = tr
+                    captured["ok_post"] = True
+                elif isinstance(body, dict) and (body.get("uuid") or body.get("id") or body.get("orderId") or body.get("entity")):
+                    captured["ok_post"] = True
+        except Exception:
+            pass
+
+    initial_errors = set(_read_form_validation_errors(page))
+    start_url = (page.url or "").lower()
+    page.on("response", on_response)
+    try:
+        btn = None
+        for locator_try in (
+            lambda: page.get_by_role("button", name=re.compile(r"создать\s+заказ", re.IGNORECASE)).last,
+            lambda: page.locator("button:has-text('СОЗДАТЬ ЗАКАЗ')").last,
+            lambda: page.get_by_text("СОЗДАТЬ ЗАКАЗ", exact=False).last,
+        ):
+            try:
+                cand = locator_try()
+                if cand.is_visible(timeout=1500):
+                    btn = cand
+                    break
+            except Exception:
+                continue
+
+        if btn is None:
+            log("[ОШИБКА] Кнопка «СОЗДАТЬ ЗАКАЗ» не найдена на странице — заказ НЕ создан!")
+            return False, ""
+
+        try:
+            btn.scroll_into_view_if_needed(timeout=2000)
+            if btn.is_disabled(timeout=500):
+                errs = _read_form_validation_errors(page)
+                err_info = "; ".join(errs) if errs else "не заполнено обязательное поле"
+                log(f"[ОШИБКА] Кнопка «СОЗДАТЬ ЗАКАЗ» неактивна — заказ НЕ создан ({err_info})!")
+                return False, ""
+        except Exception:
+            pass
+
+        try:
+            btn.click(timeout=5000)
+        except Exception as e:
+            log(f"[ОШИБКА] Не удалось нажать «СОЗДАТЬ ЗАКАЗ»: {e}")
+            return False, ""
+
+        deadline = time.time() + 14.0
+        saw_new_err_at = None
+        while time.time() < deadline:
+            page.wait_for_timeout(500)
+
+            if captured["track"]:
+                log(f"-> СДЭК подтвердил создание заказа: {captured['track']}")
+                page.wait_for_timeout(1500)
+                return True, captured["track"]
+
+            cur_url = (page.url or "").lower()
+            if cur_url != start_url and any(tok in cur_url for tok in ("order-history", "/order/", "/orders/", "success")):
+                m_url = re.search(r"/orders?/(\d{9,12})", cur_url)
+                url_track = m_url.group(1) if m_url and m_url.group(1) not in known_tracks else ""
+                log(f"-> Переход после создания заказа подтверждён{f' (трек {url_track})' if url_track else ''}.")
+                page.wait_for_timeout(1500)
+                return True, url_track
+
+            try:
+                page_check = page.evaluate(
+                    """(knownArr) => {
+                        const known = new Set(knownArr || []);
+                        const txt = (document.body && document.body.innerText) || '';
+                        const low = txt.toLowerCase();
+                        const hasSuccess = (
+                            low.includes('заказ успешно создан') ||
+                            low.includes('заказ создан') ||
+                            low.includes('накладная создана') ||
+                            low.includes('перейти к списку заказов')
+                        );
+                        if (hasSuccess) {
+                            const matches = txt.match(/\\b\\d{9,12}\\b/g) || [];
+                            for (const m of matches) {
+                                if (!known.has(m) && m !== '5408154542') return {ok: true, track: m};
+                            }
+                            return {ok: true, track: ''};
+                        }
+                        return {ok: false, track: ''};
+                    }""",
+                    list(known_tracks),
+                )
+                if isinstance(page_check, dict) and page_check.get("ok"):
+                    tr = str(page_check.get("track") or "")
+                    log(f"-> СДЭК показал подтверждение создания заказа{f': {tr}' if tr else ''}.")
+                    page.wait_for_timeout(1500)
+                    return True, tr
+            except Exception:
+                pass
+
+            if captured["http_err"]:
+                log(f"[ОШИБКА] СДЭК отклонил создание заказа ({captured['http_err']})! Чужую накладную НЕ печатаю.")
+                return False, ""
+
+            if captured["ok_post"] and (deadline - time.time()) <= 10.0:
+                log("-> Сервер СДЭК принял запрос на создание заказа.")
+                page.wait_for_timeout(1500)
+                return True, ""
+
+            # Если через 4 секунды на форме появились НОВЫЕ ошибки валидации — заказ точно не ушёл
+            if not captured["ok_post"] and (deadline - time.time()) <= 10.0:
+                cur_errs = [e for e in _read_form_validation_errors(page) if e not in initial_errors]
+                if cur_errs:
+                    if saw_new_err_at is None:
+                        saw_new_err_at = time.time()
+                    elif time.time() - saw_new_err_at >= 1.5:
+                        log(f"[ОШИБКА] Заказ НЕ создан — ошибки на форме СДЭК: {'; '.join(cur_errs)}")
+                        return False, ""
+
+        new_errs = [e for e in _read_form_validation_errors(page) if e not in initial_errors]
+        if new_errs:
+            log(f"[ОШИБКА] Заказ НЕ создан — ошибки на форме СДЭК: {'; '.join(new_errs)}")
+            return False, ""
+
+        # Если явных ошибок не было, разрешаем проверку «Списка заказов»,
+        # но там будут приняты ТОЛЬКО абсолютно новые треки (не из history.json и не из старого списка)
+        log("-> Явного редиректа не было — проверяю «Список заказов» на появление нового трека...")
+        return True, ""
+    finally:
+        try:
+            page.remove_listener("response", on_response)
+        except Exception:
+            pass
 
 
 def _get_captcha_ocr(log: Callable[[str], None]):
@@ -1023,105 +1298,130 @@ def _download_waybill_from_order_list(
     context,
     copies: int,
     log: Callable[[str], None],
+    known_tracks: set[str],
+    expected_track: str = "",
     city_to: str = "",
     slot_id: int = 1,
 ) -> tuple[str | None, str]:
     """
-    Переходит в Список заказов -> считывает трек-номер последнего созданного заказа
-    (с защитой от дублирования при одновременных окнах) -> три точки ->
-    Распечатать документы -> Накладная (3 копии) -> РАСПЕЧАТАТЬ ->
-    перехватывает PDF и сохраняет на диск для SumatraPDF.
+    Переходит в Список заказов -> находит СТРОГО НОВЫЙ заказ (никогда не хватает старые треки
+    из history.json / preexisting_tracks / _CLAIMED_TRACKS) -> три точки -> Распечатать документы ->
+    Накладная (3 копии) -> РАСПЕЧАТАТЬ -> сохраняет PDF для SumatraPDF.
     """
     log("14. Перехожу в «Список заказов» для печати накладной (3 копии)...")
-    try:
-        page.goto("https://lk.cdek.ru/order-history", wait_until="domcontentloaded", timeout=30000)
-    except Exception:
-        _safe_click_text(page, "Список заказов", timeout=4000)
-
-    page.wait_for_timeout(2500)
-    _dismiss_popups_once(page, log)
-
-    try:
-        page.wait_for_selector("text=Создан", timeout=15000)
-    except Exception:
-        pass
-    page.wait_for_timeout(1200)
-
     city_short = re.sub(r"\s+", " ", (city_to or "").split(",")[0].lower().replace("ё", "е")).strip()
 
-    log("-> Нажимаю три точки у созданного заказа...")
     clicked_dots = False
     track_number = ""
 
-    with _TRACK_LOCK:
-        now_ts = time.time()
-        expired = [k for k, ts in _CLAIMED_TRACKS.items() if now_ts - ts > 180]
-        for k in expired:
-            _CLAIMED_TRACKS.pop(k, None)
-        claimed_list = list(_CLAIMED_TRACKS.keys())
+    for attempt in range(1, 4):
+        try:
+            page.goto("https://lk.cdek.ru/order-history", wait_until="domcontentloaded", timeout=30000)
+        except Exception:
+            _safe_click_text(page, "Список заказов", timeout=4000)
+
+        page.wait_for_timeout(2500)
+        _dismiss_popups_once(page, log)
 
         try:
-            res = page.evaluate(
-                """({cityShort, claimedTracks}) => {
-                    const norm = (s) => (s || '').toLowerCase().replace(/ё/g, 'е').replace(/\\s+/g, ' ').trim();
-                    const claimed = new Set(claimedTracks || []);
-                    const rows = Array.from(document.querySelectorAll('tbody tr, [class*="order-row" i], [class*="table-row" i]'))
-                        .filter(r => r.offsetParent !== null && /\\d{8,}/.test(r.innerText || ''));
-                    if (rows.length === 0) return {clicked: false, track: ''};
-
-                    const parsed = rows.slice(0, 12).map((row, idx) => {
-                        const raw = row.innerText || '';
-                        const low = norm(raw);
-                        const m = raw.match(/\\b(\\d{8,12})\\b/);
-                        const track = m ? m[1] : '';
-                        const isCreated = low.includes('создан');
-                        const hasCity = cityShort ? low.includes(cityShort) : false;
-                        const isUnclaimed = !track || !claimed.has(track);
-                        return {row, track, isCreated, hasCity, isUnclaimed, idx};
-                    });
-
-                    let target =
-                        parsed.find(r => r.isUnclaimed && r.isCreated && r.hasCity) ||
-                        parsed.find(r => r.isUnclaimed && r.isCreated) ||
-                        parsed.find(r => r.isUnclaimed && r.hasCity) ||
-                        parsed.find(r => r.isUnclaimed) ||
-                        parsed[0];
-
-                    const row = target.row;
-                    const track = target.track;
-                    const btns = Array.from(row.querySelectorAll('button, [role="button"], svg, [class*="menu" i], [class*="more" i], [class*="dots" i]'))
-                        .filter(el => el.offsetParent !== null);
-                    if (btns.length > 0) {
-                        let rightmost = btns[0];
-                        let maxRight = rightmost.getBoundingClientRect().right;
-                        for (const b of btns) {
-                            const r = b.getBoundingClientRect().right;
-                            if (r >= maxRight) {
-                                maxRight = r;
-                                rightmost = b;
-                            }
-                        }
-                        rightmost.scrollIntoView({block: 'center'});
-                        rightmost.click();
-                        return {clicked: true, track: track};
-                    }
-                    return {clicked: false, track: track};
-                }""",
-                {"cityShort": city_short, "claimedTracks": claimed_list},
-            )
-            if isinstance(res, dict):
-                clicked_dots = bool(res.get("clicked"))
-                track_number = str(res.get("track") or "").strip()
-                if track_number:
-                    _CLAIMED_TRACKS[track_number] = time.time()
+            page.wait_for_selector("text=Создан", timeout=12000)
         except Exception:
-            clicked_dots = False
+            pass
+        page.wait_for_timeout(1200)
 
-    if track_number:
-        log(f"-> Трек-номер заказа: {track_number}")
+        with _TRACK_LOCK:
+            now_ts = time.time()
+            expired = [k for k, ts in _CLAIMED_TRACKS.items() if now_ts - ts > 86400]
+            for k in expired:
+                _CLAIMED_TRACKS.pop(k, None)
+
+            blocked = set(known_tracks) | set(_CLAIMED_TRACKS.keys())
+            if expected_track:
+                blocked.discard(expected_track)
+
+            try:
+                res = page.evaluate(
+                    """({cityShort, blockedTracks, expectedTrack}) => {
+                        const norm = (s) => (s || '').toLowerCase().replace(/ё/g, 'е').replace(/\\s+/g, ' ').trim();
+                        const blocked = new Set(blockedTracks || []);
+                        const rows = Array.from(document.querySelectorAll('tbody tr, [class*="order-row" i], [class*="table-row" i]'))
+                            .filter(r => r.offsetParent !== null && /\\d{9,}/.test(r.innerText || ''));
+                        if (rows.length === 0) return {clicked: false, track: '', found: false};
+
+                        const parsed = rows.slice(0, 20).map((row, idx) => {
+                            const raw = row.innerText || '';
+                            const low = norm(raw);
+                            const m = raw.match(/\\b(\\d{9,12})\\b/);
+                            const track = m ? m[1] : '';
+                            const isCreated = low.includes('создан');
+                            const hasCity = cityShort ? low.includes(cityShort) : false;
+                            const isNew = Boolean(track) && !blocked.has(track);
+                            return {row, track, isCreated, hasCity, isNew, idx};
+                        });
+
+                        let target = null;
+                        if (expectedTrack) {
+                            target = parsed.find(r => r.track === expectedTrack) || null;
+                        } else {
+                            target =
+                                parsed.find(r => r.isNew && r.isCreated && r.hasCity) ||
+                                parsed.find(r => r.isNew && r.isCreated) ||
+                                parsed.find(r => r.isNew && r.hasCity) ||
+                                parsed.find(r => r.isNew) ||
+                                null;
+                        }
+
+                        if (!target) {
+                            return {clicked: false, track: '', found: false};
+                        }
+
+                        const row = target.row;
+                        const track = target.track;
+                        const btns = Array.from(row.querySelectorAll('button, [role="button"], svg, [class*="menu" i], [class*="more" i], [class*="dots" i]'))
+                            .filter(el => el.offsetParent !== null);
+                        if (btns.length > 0) {
+                            let rightmost = btns[0];
+                            let maxRight = rightmost.getBoundingClientRect().right;
+                            for (const b of btns) {
+                                const r = b.getBoundingClientRect().right;
+                                if (r >= maxRight) {
+                                    maxRight = r;
+                                    rightmost = b;
+                                }
+                            }
+                            rightmost.scrollIntoView({block: 'center'});
+                            rightmost.click();
+                            return {clicked: true, track: track, found: true};
+                        }
+                        return {clicked: false, track: track, found: true};
+                    }""",
+                    {
+                        "cityShort": city_short,
+                        "blockedTracks": list(blocked),
+                        "expectedTrack": expected_track,
+                    },
+                )
+                if isinstance(res, dict) and res.get("found"):
+                    clicked_dots = bool(res.get("clicked"))
+                    track_number = str(res.get("track") or "").strip()
+                    if track_number:
+                        _CLAIMED_TRACKS[track_number] = time.time()
+                    break
+            except Exception:
+                pass
+
+        if attempt < 3:
+            log(f"-> Новый заказ ещё не появился в списке (попытка {attempt}/3), обновляю страницу...")
+            page.wait_for_timeout(2000)
+
+    if not track_number:
+        log("[ОШИБКА] Новый заказ не появился в «Списке заказов» СДЭК (все верхние треки — старые). Печать отменена, чтобы не продублировать чужой трек!")
+        return None, ""
+
+    log(f"-> Найден новый трек-номер заказа: {track_number}")
 
     if not clicked_dots:
-        log("[ВНИМАНИЕ] Не удалось автоматически нажать три точки у заказа.")
+        log("[ВНИМАНИЕ] Не удалось автоматически нажать три точки у нового заказа.")
         return None, track_number
 
     page.wait_for_timeout(800)
@@ -1168,7 +1468,7 @@ def _download_waybill_from_order_list(
         resp = context.request.get(pdf_url, timeout=30000)
         if resp.ok:
             body = resp.body()
-            filename = f"cdek_waybill_{int(time.time())}_w{slot_id}.pdf"
+            filename = f"cdek_waybill_{track_number}_{int(time.time())}_w{slot_id}.pdf"
             pdf_path = os.path.join(DOWNLOADS_DIR, filename)
             with open(pdf_path, "wb") as f:
                 f.write(body)
@@ -1807,6 +2107,13 @@ def run_cdek_order(order: dict, log: Callable[[str], None]) -> None:
                         raise RuntimeError("Не удалось дождаться входа в личный кабинет СДЭК.")
                     _save_shared_cookies(context)
 
+                # Запоминаем все уже существующие треки (из history.json + видимые на странице списка заказов),
+                # чтобы НИКОГДА не схватить и не продублировать предыдущую накладную!
+                known_tracks = _load_known_tracks()
+                if "order-history" in (page.url or "").lower():
+                    page.wait_for_timeout(800)
+                    known_tracks |= _read_visible_order_tracks(page)
+
                 # --- ШАГ 2: КЛИК «Новый заказ» + автовозврат на старый дизайн ---
                 wlog("3. Открываю «Новый заказ»...")
                 opened_new_order = False
@@ -1962,20 +2269,29 @@ def run_cdek_order(order: dict, log: Callable[[str], None]) -> None:
                 if order.get("order_comment"):
                     _fill_order_comment(page, order["order_comment"], wlog)
 
-                # --- ШАГ 12: СОЗДАНИЕ ЗАКАЗА ---
-                wlog("13. Нажимаю «СОЗДАТЬ ЗАКАЗ»...")
-                _safe_click_text(page, "СОЗДАТЬ ЗАКАЗ", timeout=5000)
-                page.wait_for_timeout(5000)
+                # Обновляем список уже известных треков прямо перед отправкой (на случай параллельных окон)
+                known_tracks |= _load_known_tracks()
 
-                # --- ШАГ 13: СПИСОК ЗАКАЗОВ -> ТРЕК-НОМЕР -> ТРИ ТОЧКИ -> РАСПЕЧАТАТЬ ДОКУМЕНТЫ (3 КОПИИ) -> SUMATRAPDF ---
+                # --- ШАГ 12: СОЗДАНИЕ ЗАКАЗА С ЖЁСТКОЙ ПРОВЕРКОЙ ---
+                wlog("13. Нажимаю «СОЗДАТЬ ЗАКАЗ» и проверяю подтверждение СДЭК...")
+                created_ok, expected_track = _submit_order_and_verify(page, known_tracks, wlog)
+                if not created_ok:
+                    raise RuntimeError("Заказ не был создан в СДЭК (см. причину в логе выше).")
+
+                # --- ШАГ 13: СПИСОК ЗАКАЗОВ -> ТОЛЬКО НОВЫЙ ТРЕК -> 3 КОПИИ -> SUMATRAPDF ---
                 pdf_path, track_number = _download_waybill_from_order_list(
                     page,
                     context,
                     copies=3,
                     log=wlog,
+                    known_tracks=known_tracks,
+                    expected_track=expected_track,
                     city_to=order.get("city_to", ""),
                     slot_id=slot_id,
                 )
+
+                if not track_number:
+                    raise RuntimeError("Новый трек не появился в Списке заказов — дубль чужой накладной предотвращён.")
 
                 ok = False
                 if pdf_path:
@@ -1983,22 +2299,21 @@ def run_cdek_order(order: dict, log: Callable[[str], None]) -> None:
                         ok, msg = print_pdf_silent(pdf_path)
                     wlog(f"-> {msg}")
 
-                if pdf_path or track_number:
-                    with _HISTORY_LOCK:
-                        add_history_entry(
-                            {
-                                "recipient": order.get("recipient_company") or order.get("recipient_fio", ""),
-                                "city_to": order.get("city_to", ""),
-                                "date": pickup_date,
-                                "tariff": order.get("tariff", ""),
-                                "pvz": pvz_query,
-                                "track": track_number,
-                                "pdf": os.path.basename(pdf_path) if pdf_path else "",
-                                "printed": ok,
-                            }
-                        )
+                with _HISTORY_LOCK:
+                    add_history_entry(
+                        {
+                            "recipient": order.get("recipient_company") or order.get("recipient_fio", ""),
+                            "city_to": order.get("city_to", ""),
+                            "date": pickup_date,
+                            "tariff": order.get("tariff", ""),
+                            "pvz": pvz_query,
+                            "track": track_number,
+                            "pdf": os.path.basename(pdf_path) if pdf_path else "",
+                            "printed": ok,
+                        }
+                    )
 
-                wlog("ГОТОВО! Заказ оформлен и отправлен на печать.")
+                wlog(f"ГОТОВО! Заказ {track_number} оформлен и отправлен на печать.")
                 page.wait_for_timeout(3000)
             finally:
                 context.close()
