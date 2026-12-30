@@ -1,2343 +1,2447 @@
 import datetime
 import json
-import queue
+import os
 import re
 import threading
-import flet as ft
-from storage import load_recipients, save_recipients, load_history, HISTORY_FILE
-from printer import is_sumatra_ready
-from cdek_pvz import fetch_cdek_pvz
-from cdek_worker import run_cdek_order
+import time
+from typing import Callable
+from playwright.sync_api import sync_playwright, Page
+from storage import DOWNLOADS_DIR, add_history_entry, get_app_dir, load_history
+from printer import print_pdf_silent
+
+CDEK_URL = "https://lk.cdek.ru/"
+PROFILE_DIR = os.path.join(get_app_dir(), "cdek_profile")
+COOKIES_FILE = os.path.join(get_app_dir(), "cdek_cookies.json")
+
+_OCR_INSTANCE = None
+_OCR_LOCK = threading.Lock()
+_SLOT_LOCK = threading.Lock()
+_BUSY_SLOTS: set[int] = set()
+_COOKIES_LOCK = threading.Lock()
+_PRINT_LOCK = threading.Lock()
+_HISTORY_LOCK = threading.Lock()
+_TRACK_LOCK = threading.Lock()
+_CLAIMED_TRACKS: dict[str, float] = {}
 
 
-THEMES = {
-    "Тёмная ночь": {
-        "mode": ft.ThemeMode.DARK,
-        "bold_ui": False,
-        "page_bg": "#0b0f19",
-        "sidebar_bg": "#111827",
-        "card_bg": "#151d2e",
-        "recip_card_bg": "#2a121b",
-        "recip_input_bg": "#1b0c12",
-        "subcard_bg": "#101725",
-        "input_bg": "#0b101b",
-        "item_bg": "#161f30",
-        "item_selected_bg": "#0f2e24",
-        "footer_bg": "#131a29",
-        "log_bg": "#080c14",
-        "border": "#26334a",
-        "input_border": "#334155",
-        "text_primary": "#ffffff",
-        "text_secondary": "#94a3b8",
-        "text_checkbox": "#e2e8f0",
-        "pvz_addr": "#fde047",
-        "accents": {
-            "order": "#38bdf8",
-            "sender": "#60a5fa",
-            "recip": "#ff3b6b",
-            "goods": "#c084fc",
-            "ship": "#34d399",
-            "comment": "#94a3b8",
-        },
-    },
-    "Светлая классика": {
-        "mode": ft.ThemeMode.LIGHT,
-        "bold_ui": True,
-        "page_bg": "#f1f5f9",
-        "sidebar_bg": "#ffffff",
-        "card_bg": "#ffffff",
-        "recip_card_bg": "#fef2f2",
-        "recip_input_bg": "#fff5f5",
-        "subcard_bg": "#f8fafc",
-        "input_bg": "#ffffff",
-        "item_bg": "#f8fafc",
-        "item_selected_bg": "#dcfce7",
-        "footer_bg": "#ffffff",
-        "log_bg": "#f1f5f9",
-        "border": "#cbd5e1",
-        "input_border": "#64748b",
-        "text_primary": "#090d16",
-        "text_secondary": "#1e293b",
-        "text_checkbox": "#090d16",
-        "pvz_addr": "#92400e",
-        "accents": {
-            "order": "#0369a1",
-            "sender": "#2563eb",
-            "recip": "#dc2626",
-            "goods": "#6d28d9",
-            "ship": "#047857",
-            "comment": "#475569",
-        },
-    },
-    "Изумруд СДЭК": {
-        "mode": ft.ThemeMode.DARK,
-        "bold_ui": False,
-        "page_bg": "#061410",
-        "sidebar_bg": "#0a1f19",
-        "card_bg": "#0e2921",
-        "recip_card_bg": "#261119",
-        "recip_input_bg": "#190b10",
-        "subcard_bg": "#091c16",
-        "input_bg": "#061510",
-        "item_bg": "#113128",
-        "item_selected_bg": "#14532d",
-        "footer_bg": "#0a1f19",
-        "log_bg": "#040d0a",
-        "border": "#1d4d3e",
-        "input_border": "#286653",
-        "text_primary": "#f0fdf4",
-        "text_secondary": "#86efac",
-        "text_checkbox": "#dcfce7",
-        "pvz_addr": "#fde047",
-        "accents": {
-            "order": "#34d399",
-            "sender": "#38bdf8",
-            "recip": "#ff3b6b",
-            "goods": "#a78bfa",
-            "ship": "#4ade80",
-            "comment": "#6ee7b7",
-        },
-    },
-    "Глубокий океан": {
-        "mode": ft.ThemeMode.DARK,
-        "bold_ui": False,
-        "page_bg": "#071120",
-        "sidebar_bg": "#0b192e",
-        "card_bg": "#0f223d",
-        "recip_card_bg": "#28121c",
-        "recip_input_bg": "#190b12",
-        "subcard_bg": "#0a172b",
-        "input_bg": "#071222",
-        "item_bg": "#13294a",
-        "item_selected_bg": "#113a4b",
-        "footer_bg": "#0b192e",
-        "log_bg": "#050c17",
-        "border": "#1e3a5f",
-        "input_border": "#2c5282",
-        "text_primary": "#f0f9ff",
-        "text_secondary": "#7dd3fc",
-        "text_checkbox": "#e0f2fe",
-        "pvz_addr": "#fde047",
-        "accents": {
-            "order": "#38bdf8",
-            "sender": "#60a5fa",
-            "recip": "#ff3b6b",
-            "goods": "#c084fc",
-            "ship": "#2dd4bf",
-            "comment": "#93c5fd",
-        },
-    },
-    "Графит и золото": {
-        "mode": ft.ThemeMode.DARK,
-        "bold_ui": False,
-        "page_bg": "#121212",
-        "sidebar_bg": "#1a1a1a",
-        "card_bg": "#202020",
-        "recip_card_bg": "#2a1219",
-        "recip_input_bg": "#1c0c11",
-        "subcard_bg": "#181818",
-        "input_bg": "#121212",
-        "item_bg": "#262626",
-        "item_selected_bg": "#332b14",
-        "footer_bg": "#1a1a1a",
-        "log_bg": "#0d0d0d",
-        "border": "#383838",
-        "input_border": "#525252",
-        "text_primary": "#fafafa",
-        "text_secondary": "#a3a3a3",
-        "text_checkbox": "#e5e5e5",
-        "pvz_addr": "#facc15",
-        "accents": {
-            "order": "#eab308",
-            "sender": "#38bdf8",
-            "recip": "#ff3b6b",
-            "goods": "#c084fc",
-            "ship": "#22c55e",
-            "comment": "#a3a3a3",
-        },
-    },
-    "Чёрное золото": {
-        "mode": ft.ThemeMode.DARK,
-        "bold_ui": False,
-        "page_bg": "#050505",
-        "sidebar_bg": "#0a0a0a",
-        "card_bg": "#101010",
-        "recip_card_bg": "#220d14",
-        "recip_input_bg": "#14070b",
-        "subcard_bg": "#080808",
-        "input_bg": "#050505",
-        "item_bg": "#141414",
-        "item_selected_bg": "#241d08",
-        "footer_bg": "#0a0a0a",
-        "log_bg": "#030303",
-        "border": "#3b2f10",
-        "input_border": "#5c4818",
-        "text_primary": "#fffbeb",
-        "text_secondary": "#d4af37",
-        "text_checkbox": "#fef3c7",
-        "pvz_addr": "#facc15",
-        "accents": {
-            "order": "#f5c542",
-            "sender": "#38bdf8",
-            "recip": "#ff3b6b",
-            "goods": "#d4af37",
-            "ship": "#34d399",
-            "comment": "#a8a29e",
-        },
-    },
-    "Тёплый песок": {
-        "mode": ft.ThemeMode.LIGHT,
-        "bold_ui": False,
-        "page_bg": "#f5f0e6",
-        "sidebar_bg": "#fbf8f1",
-        "card_bg": "#fffdf9",
-        "recip_card_bg": "#fee2e2",
-        "recip_input_bg": "#fff5f5",
-        "subcard_bg": "#f7f2e7",
-        "input_bg": "#ffffff",
-        "item_bg": "#f7f2e7",
-        "item_selected_bg": "#dcfce7",
-        "footer_bg": "#fbf8f1",
-        "log_bg": "#efe8d8",
-        "border": "#d6ccb8",
-        "input_border": "#b5a890",
-        "text_primary": "#292524",
-        "text_secondary": "#57534e",
-        "text_checkbox": "#292524",
-        "pvz_addr": "#9a3412",
-        "accents": {
-            "order": "#0369a1",
-            "sender": "#1d4ed8",
-            "recip": "#dc2626",
-            "goods": "#6d28d9",
-            "ship": "#047857",
-            "comment": "#78716c",
-        },
-    },
-}
-
-TARIFF_OPTIONS = [
-    "Посылка дверь-склад",
-    "СДЭК Документы дверь-склад",
-    "Экспресс дверь-склад",
-    "Экспресс дверь-дверь",
-    "Экспресс склад-склад",
-    "Экспресс склад-дверь",
-    "Супер-экспресс до 18 дверь-склад",
-    "Супер-экспресс до 16 дверь-склад",
-    "Магистральный экспресс дверь-склад",
-]
-
-RU_WEEKDAYS = [
-    "Понедельник",
-    "Вторник",
-    "Среда",
-    "Четверг",
-    "Пятница",
-    "Суббота",
-    "Воскресенье",
-]
-
-
-def _plural_windows(n: int) -> str:
-    if n % 10 == 1 and n % 100 != 11:
-        return f"{n} окно"
-    if 2 <= n % 10 <= 4 and not (12 <= n % 100 <= 14):
-        return f"{n} окна"
-    return f"{n} окон"
-
-
-def _normalize_recipient(item: dict) -> dict:
+def _acquire_profile_slot() -> tuple[int, str]:
     """
-    Приводит запись получателя к формату с двумя отдельными полями: company и fio.
-    Для ЮР. ЛИЦО: если ФИО не указано — подставляет название фирмы в оба поля.
+    Выделяет свободный слот профиля браузера для параллельных окон:
+    слот 1 использует основной cdek_profile, слоты 2, 3... — cdek_profile_2, cdek_profile_3...
     """
-    r = dict(item)
-    rec_type = (r.get("recipient_type") or "ФИЗ. ЛИЦО").strip()
-    raw_name = (r.get("name") or "").strip()
-    company = (r.get("company") or "").strip()
-    fio = (r.get("fio") or "").strip()
-
-    if rec_type == "ЮР. ЛИЦО":
-        if not company and not fio:
-            m = re.match(r"^(.*?)\s*\(([^()]+)\)\s*$", raw_name)
-            if m:
-                company = m.group(1).strip()
-                fio = m.group(2).strip()
-            else:
-                company = raw_name
-                fio = raw_name
-        elif company and not fio:
-            fio = company
-        elif fio and not company:
-            company = fio
-        display_name = company or fio or raw_name
-    else:
-        if not fio:
-            fio = raw_name
-        display_name = fio or company or raw_name
-
-    r["recipient_type"] = rec_type
-    r["company"] = company
-    r["fio"] = fio
-    r["name"] = display_name
-    r["template"] = display_name
-    return r
+    with _SLOT_LOCK:
+        slot = 1
+        while slot in _BUSY_SLOTS:
+            slot += 1
+        _BUSY_SLOTS.add(slot)
+    profile_path = PROFILE_DIR if slot == 1 else f"{PROFILE_DIR}_{slot}"
+    os.makedirs(profile_path, exist_ok=True)
+    return slot, profile_path
 
 
-def _entry_day_key(h: dict) -> str:
-    """Извлекает дату DD.MM.YYYY из записи истории (по времени создания или дате забора)."""
-    created = (h.get("created_at") or "").strip()
-    m = re.search(r"(\d{2}\.\d{2}\.\d{4})", created)
-    if m:
-        return m.group(1)
-    d = (h.get("date") or "").strip()
-    m2 = re.search(r"(\d{2}\.\d{2}\.\d{4})", d)
-    if m2:
-        return m2.group(1)
-    return datetime.date.today().strftime("%d.%m.%Y")
+def _release_profile_slot(slot: int) -> None:
+    with _SLOT_LOCK:
+        _BUSY_SLOTS.discard(slot)
 
 
-def _format_day_title(day_str: str, count: int) -> str:
+def _save_shared_cookies(context) -> None:
+    """Сохраняет cookies авторизованной сессии для подхвата параллельными окнами."""
     try:
-        dt = datetime.datetime.strptime(day_str, "%d.%m.%Y").date()
-        wd = RU_WEEKDAYS[dt.weekday()]
-        return f"{wd}, {day_str}  ({count} шт.)"
-    except Exception:
-        return f"{day_str}  ({count} шт.)"
-
-
-def _format_track_line(h: dict) -> str:
-    rec = (h.get("recipient") or "").strip()
-    track = (h.get("track") or "").strip()
-    return f"{rec} {track}".strip() if track else rec
-
-
-def main(page: ft.Page):
-    page.title = "Электроконнект — СДЭК (Выписка накладных)"
-    page.padding = 0
-    page.window.width = 1380
-    page.window.height = 880
-    page.window.min_width = 1120
-    page.window.min_height = 700
-
-    current_theme_name = "Графит и золото"
-
-    def th():
-        return THEMES[current_theme_name]
-
-    def _w_input(t):
-        return ft.FontWeight.BOLD if t.get("bold_ui") else ft.FontWeight.W_500
-
-    def _w_label(t):
-        return ft.FontWeight.BOLD if t.get("bold_ui") else ft.FontWeight.W_600
-
-    def _w_sub(t):
-        return ft.FontWeight.W_700 if t.get("bold_ui") else ft.FontWeight.NORMAL
-
-    page.theme_mode = th()["mode"]
-    page.bgcolor = th()["page_bg"]
-
-    raw_recipients = load_recipients()
-    recipients = [_normalize_recipient(r) for r in raw_recipients]
-    if any(r.get("company") is None or r.get("fio") is None for r in raw_recipients):
-        save_recipients(recipients)
-
-    loaded_pvz: list[dict] = []
-    pvz_load_seq = 0
-    last_fetched_city = ""
-    today = datetime.date.today()
-    tomorrow = today + datetime.timedelta(days=1)
-
-    order_queue: queue.Queue = queue.Queue()
-    # По умолчанию очередь отключена — заказы запускаются одновременно в разных окнах
-    queue_state = {"enabled": False, "active_jobs": [], "pending": 0}
-    queue_lock = threading.Lock()
-    ui_lock = threading.RLock()
-    failed_orders_state = {"items": [], "dlg": None}
-
-    themed_inputs: list[tuple[ft.Control, str, bool]] = []
-    themed_checkboxes: list[tuple[ft.Checkbox, str]] = []
-    themed_section_cards: list[tuple[ft.Container, ft.Icon, ft.Text, str, bool]] = []
-    themed_sub_cards: list[tuple[ft.Container, ft.Icon, ft.Text, str]] = []
-    themed_primary_texts: list[ft.Text] = []
-    themed_secondary_texts: list[ft.Text] = []
-    themed_accent_texts: list[tuple[ft.Text, str]] = []
-    themed_dividers: list[ft.Divider] = []
-
-    def copy_to_clipboard(text: str, toast_msg: str):
-        if not text:
+        cookies = context.cookies()
+        if not cookies:
             return
-        page.set_clipboard(text)
-        page.open(
-            ft.SnackBar(
-                content=ft.Text(toast_msg, color="#ffffff", weight=ft.FontWeight.BOLD),
-                bgcolor="#059669",
-                duration=2000,
-            )
+        with _COOKIES_LOCK:
+            with open(COOKIES_FILE, "w", encoding="utf-8") as f:
+                json.dump(cookies, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def _seed_shared_cookies(context) -> None:
+    """Подгружает общие cookies в дополнительное окно, чтобы ускорить вход."""
+    try:
+        with _COOKIES_LOCK:
+            if not os.path.isfile(COOKIES_FILE):
+                return
+            with open(COOKIES_FILE, "r", encoding="utf-8") as f:
+                raw_cookies = json.load(f)
+        if not isinstance(raw_cookies, list) or not raw_cookies:
+            return
+        cleaned = []
+        for c in raw_cookies:
+            if not isinstance(c, dict) or not c.get("name") or not c.get("domain"):
+                continue
+            item = {
+                "name": str(c["name"]),
+                "value": str(c.get("value", "")),
+                "domain": str(c["domain"]),
+                "path": str(c.get("path", "/")),
+            }
+            if isinstance(c.get("expires"), (int, float)) and c["expires"] > 0:
+                item["expires"] = c["expires"]
+            if isinstance(c.get("httpOnly"), bool):
+                item["httpOnly"] = c["httpOnly"]
+            if isinstance(c.get("secure"), bool):
+                item["secure"] = c["secure"]
+            if c.get("sameSite") in ("Strict", "Lax", "None"):
+                item["sameSite"] = c["sameSite"]
+            cleaned.append(item)
+        if cleaned:
+            context.add_cookies(cleaned)
+    except Exception:
+        pass
+
+
+def _load_history_tracks_unlocked() -> set[str]:
+    tracks: set[str] = set()
+    try:
+        for item in load_history():
+            if isinstance(item, dict):
+                tr = str(item.get("track") or "").strip()
+                if tr:
+                    tracks.add(tr)
+    except Exception:
+        pass
+    return tracks
+
+
+def _load_known_tracks() -> set[str]:
+    """Возвращает все треки, уже записанные в history.json и занятые в текущей сессии (24 часа)."""
+    with _HISTORY_LOCK:
+        tracks = _load_history_tracks_unlocked()
+    with _TRACK_LOCK:
+        now_ts = time.time()
+        expired = [k for k, ts in _CLAIMED_TRACKS.items() if now_ts - ts > 86400]
+        for k in expired:
+            _CLAIMED_TRACKS.pop(k, None)
+        tracks.update(_CLAIMED_TRACKS.keys())
+    return tracks
+
+
+def _read_visible_order_tracks(page: Page) -> set[str]:
+    """Считывает треки, уже видимые на странице «Список заказов» до оформления нового заказа."""
+    try:
+        found = page.evaluate(
+            """() => {
+                const rows = Array.from(document.querySelectorAll('tbody tr, [class*="order-row" i], [class*="table-row" i]'))
+                    .filter(r => r.offsetParent !== null);
+                const out = [];
+                for (const r of rows.slice(0, 30)) {
+                    const m = (r.innerText || '').match(/\\b(\\d{9,12})\\b/);
+                    if (m) out.push(m[1]);
+                }
+                return out;
+            }"""
         )
+        if isinstance(found, list):
+            return {str(x).strip() for x in found if str(x).strip()}
+    except Exception:
+        pass
+    return set()
 
-    def show_order_error_alert(rec_label: str, city_to: str, reason: str):
-        """Показывает яркое красное предупреждение, если накладная НЕ провелась или НЕ распечаталась."""
-        with ui_lock:
-            city_part = f" ({city_to})" if city_to else ""
-            entry = f"• {rec_label}{city_part}\n  Причина: {reason}"
-            failed_orders_state["items"].append(entry)
 
-            old_dlg = failed_orders_state.get("dlg")
-            if old_dlg is not None:
+def _extract_track_from_json(obj, depth: int = 0) -> str:
+    """Извлекает номер созданного заказа СДЭК из JSON-ответа API."""
+    if depth > 6 or obj is None:
+        return ""
+    if isinstance(obj, dict):
+        priority_keys = (
+            "cdeknumber",
+            "cdek_number",
+            "ordernumber",
+            "order_number",
+            "cdekordernumber",
+            "waybillnumber",
+            "tracknumber",
+            "number",
+        )
+        lower_map = {str(k).lower(): v for k, v in obj.items()}
+        for pk in priority_keys:
+            if pk in lower_map and lower_map[pk] is not None:
+                val = str(lower_map[pk]).strip()
+                if re.fullmatch(r"\d{9,12}", val) and val != "5408154542":
+                    if pk == "number" and val.startswith(("79", "89", "7495", "7499")):
+                        continue
+                    return val
+        for v in obj.values():
+            res = _extract_track_from_json(v, depth + 1)
+            if res:
+                return res
+    elif isinstance(obj, list):
+        for item in obj[:10]:
+            res = _extract_track_from_json(item, depth + 1)
+            if res:
+                return res
+    return ""
+
+
+def _collect_order_meta_from_json(obj, out_map: dict[str, str], depth: int = 0) -> None:
+    """Собирает из JSON списка заказов СДЭК соответствие {трек: текст_заказа} для сверки получателя."""
+    if depth > 6 or obj is None:
+        return
+    if isinstance(obj, dict):
+        track = ""
+        lower_map = {str(k).lower(): v for k, v in obj.items()}
+        for pk in ("cdeknumber", "cdek_number", "ordernumber", "order_number", "cdekordernumber", "number"):
+            val = lower_map.get(pk)
+            if val is not None:
+                s = str(val).strip()
+                if re.fullmatch(r"\d{9,12}", s) and s != "5408154542":
+                    if pk == "number" and s.startswith(("79", "89", "7495", "7499")):
+                        continue
+                    track = s
+                    break
+        if track:
+            try:
+                blob = json.dumps(obj, ensure_ascii=False).lower()
+                if len(blob) > len(out_map.get(track, "")):
+                    out_map[track] = blob
+            except Exception:
+                pass
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                _collect_order_meta_from_json(v, out_map, depth + 1)
+    elif isinstance(obj, list):
+        for item in obj[:40]:
+            if isinstance(item, (dict, list)):
+                _collect_order_meta_from_json(item, out_map, depth + 1)
+
+
+def _meta_matches_order(meta_text: str, order: dict) -> bool:
+    """
+    Проверяет, что заказ в СДЭК действительно принадлежит этому получателю (а не чужому).
+    Если в метаданных СДЭК есть данные получателя/телефона/ПВЗ и НИ ОДНО не совпало — возвращает False (жёсткий блок).
+    """
+    if not meta_text:
+        return True
+    low = meta_text.lower().replace("ё", "е")
+
+    has_recipient_info = any(
+        k in low for k in ("recipient", "receiver", "fio", "phone", "contragent", "deliverypoint", "pvz", "address")
+    )
+    if not has_recipient_info:
+        return True
+
+    phone_digits = re.sub(r"\D", "", str(order.get("recipient_phone") or ""))
+    if len(phone_digits) >= 4 and phone_digits[-4:] in low:
+        return True
+
+    pvz_code = (order.get("pvz_code") or "").strip().lower()
+    if len(pvz_code) >= 3 and re.search(r"(^|[^a-zа-я0-9])" + re.escape(pvz_code) + r"([^a-zа-я0-9]|$)", low):
+        return True
+
+    stop = {"ооо", "зао", "оао", "пао", "ип", "нпо", "нпп", "нпф", "нтц", "физ", "лицо"}
+    names_blob = f"{order.get('recipient_company') or ''} {order.get('recipient_fio') or ''}".lower().replace("ё", "е")
+    words = [w for w in re.findall(r"[а-яa-z]{4,}", names_blob) if w not in stop]
+    if any(w[:5] in low for w in words):
+        return True
+
+    if not words and len(phone_digits) < 4 and len(pvz_code) < 3:
+        return True
+
+    return False
+
+
+def _read_form_validation_errors(page: Page) -> list[str]:
+    """Собирает видимые ошибки валидации на форме создания заказа СДЭК."""
+    try:
+        errs = page.evaluate(
+            """() => {
+                const els = Array.from(document.querySelectorAll(
+                    '[role="alert"], [class*="error" i], [class*="invalid" i], [class*="danger" i], .ant-form-item-explain-error'
+                ));
+                const seen = new Set();
+                const out = [];
+                for (const el of els) {
+                    if (el.offsetParent === null) continue;
+                    const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                    if (!txt || txt.length < 3 || txt.length > 180) continue;
+                    if (el.children.length > 3) continue;
+                    if (!seen.has(txt)) {
+                        seen.add(txt);
+                        out.push(txt);
+                    }
+                    if (out.length >= 5) break;
+                }
+                return out;
+            }"""
+        )
+        return errs if isinstance(errs, list) else []
+    except Exception:
+        return []
+
+
+def _submit_order_and_verify(
+    page: Page,
+    known_tracks: set[str],
+    log: Callable[[str], None],
+) -> tuple[bool, str]:
+    """
+    Нажимает «СОЗДАТЬ ЗАКАЗ» и ЖЁСТКО проверяет, что заказ действительно ушёл в СДЭК:
+    перехватывает трек-номер из ответа API, ловит неактивную кнопку, ошибки HTTP 4xx/5xx
+    и новые ошибки валидации на форме. При любом сбое запрещает переход к печати.
+    """
+    captured = {"track": "", "http_err": "", "ok_post": False}
+
+    def on_response(response):
+        try:
+            req = response.request
+            if req.method not in ("POST", "PUT"):
+                return
+            url = (response.url or "").lower()
+            if "cdek.ru" not in url:
+                return
+            if any(skip in url for skip in ("history", "tariff", "calc", "pvz", "office", "city", "suggest", "metric", "analytics", "auth", "token", "check")):
+                return
+            status = response.status
+            ct = (response.headers.get("content-type") or "").lower()
+            if status >= 400:
+                msg = f"HTTP {status}"
+                if "json" in ct:
+                    try:
+                        body = response.json()
+                        msg = f"HTTP {status}: {str(body)[:180]}"
+                    except Exception:
+                        pass
+                captured["http_err"] = msg
+                return
+            if 200 <= status < 300 and "json" in ct:
+                body = response.json()
+                tr = _extract_track_from_json(body)
+                if tr and tr not in known_tracks:
+                    captured["track"] = tr
+                    captured["ok_post"] = True
+                elif isinstance(body, dict) and (body.get("uuid") or body.get("id") or body.get("orderId") or body.get("entity")):
+                    captured["ok_post"] = True
+        except Exception:
+            pass
+
+    initial_errors = set(_read_form_validation_errors(page))
+    start_url = (page.url or "").lower()
+    page.on("response", on_response)
+    try:
+        btn = None
+        for locator_try in (
+            lambda: page.get_by_role("button", name=re.compile(r"создать\s+заказ", re.IGNORECASE)).last,
+            lambda: page.locator("button:has-text('СОЗДАТЬ ЗАКАЗ')").last,
+            lambda: page.get_by_text("СОЗДАТЬ ЗАКАЗ", exact=False).last,
+        ):
+            try:
+                cand = locator_try()
+                if cand.is_visible(timeout=1500):
+                    btn = cand
+                    break
+            except Exception:
+                continue
+
+        if btn is None:
+            log("[ОШИБКА] Кнопка «СОЗДАТЬ ЗАКАЗ» не найдена — заказ НЕ проведён и НЕ распечатан!")
+            return False, ""
+
+        try:
+            btn.scroll_into_view_if_needed(timeout=2000)
+            if btn.is_disabled(timeout=500):
+                errs = _read_form_validation_errors(page)
+                err_info = "; ".join(errs) if errs else "не заполнено обязательное поле"
+                log(f"[ОШИБКА] Кнопка «СОЗДАТЬ ЗАКАЗ» неактивна — заказ НЕ проведён ({err_info})!")
+                return False, ""
+        except Exception:
+            pass
+
+        try:
+            btn.click(timeout=5000)
+        except Exception as e:
+            log(f"[ОШИБКА] Не удалось нажать «СОЗДАТЬ ЗАКАЗ»: {e}")
+            return False, ""
+
+        deadline = time.time() + 14.0
+        saw_new_err_at = None
+        while time.time() < deadline:
+            page.wait_for_timeout(500)
+
+            if captured["track"]:
+                log(f"-> СДЭК подтвердил создание заказа: {captured['track']}")
+                page.wait_for_timeout(1500)
+                return True, captured["track"]
+
+            cur_url = (page.url or "").lower()
+            if cur_url != start_url and any(tok in cur_url for tok in ("order-history", "/order/", "/orders/", "success")):
+                m_url = re.search(r"/orders?/(\d{9,12})", cur_url)
+                url_track = m_url.group(1) if m_url and m_url.group(1) not in known_tracks else ""
+                log(f"-> Переход после создания заказа подтверждён{f' (трек {url_track})' if url_track else ''}.")
+                page.wait_for_timeout(1500)
+                return True, url_track
+
+            try:
+                page_check = page.evaluate(
+                    """(knownArr) => {
+                        const known = new Set(knownArr || []);
+                        const txt = (document.body && document.body.innerText) || '';
+                        const low = txt.toLowerCase();
+                        const hasSuccess = (
+                            low.includes('заказ успешно создан') ||
+                            low.includes('заказ создан') ||
+                            low.includes('накладная создана') ||
+                            low.includes('перейти к списку заказов')
+                        );
+                        if (hasSuccess) {
+                            const matches = txt.match(/\\b\\d{9,12}\\b/g) || [];
+                            for (const m of matches) {
+                                if (!known.has(m) && m !== '5408154542') return {ok: true, track: m};
+                            }
+                            return {ok: true, track: ''};
+                        }
+                        return {ok: false, track: ''};
+                    }""",
+                    list(known_tracks),
+                )
+                if isinstance(page_check, dict) and page_check.get("ok"):
+                    tr = str(page_check.get("track") or "")
+                    log(f"-> СДЭК показал подтверждение создания заказа{f': {tr}' if tr else ''}.")
+                    page.wait_for_timeout(1500)
+                    return True, tr
+            except Exception:
+                pass
+
+            if captured["http_err"]:
+                log(f"[ОШИБКА] СДЭК отклонил создание заказа ({captured['http_err']})! Печать запрещена.")
+                return False, ""
+
+            if captured["ok_post"] and (deadline - time.time()) <= 10.0:
+                log("-> Сервер СДЭК принял запрос на создание заказа.")
+                page.wait_for_timeout(1500)
+                return True, ""
+
+            if not captured["ok_post"] and (deadline - time.time()) <= 10.0:
+                cur_errs = [e for e in _read_form_validation_errors(page) if e not in initial_errors]
+                if cur_errs:
+                    if saw_new_err_at is None:
+                        saw_new_err_at = time.time()
+                    elif time.time() - saw_new_err_at >= 1.5:
+                        log(f"[ОШИБКА] Заказ НЕ проведён — ошибки на форме СДЭК: {'; '.join(cur_errs)}")
+                        return False, ""
+
+        new_errs = [e for e in _read_form_validation_errors(page) if e not in initial_errors]
+        if new_errs:
+            log(f"[ОШИБКА] Заказ НЕ проведён — ошибки на форме СДЭК: {'; '.join(new_errs)}")
+            return False, ""
+
+        log("-> Проверяю «Список заказов» СДЭК — приму ТОЛЬКО гарантированно новый трек этого получателя...")
+        return True, ""
+    finally:
+        try:
+            page.remove_listener("response", on_response)
+        except Exception:
+            pass
+
+
+def _get_captcha_ocr(log: Callable[[str], None]):
+    """Потокобезопасно инициализирует локальную нейросеть ddddocr для распознавания капчи."""
+    global _OCR_INSTANCE
+    with _OCR_LOCK:
+        if _OCR_INSTANCE is not None:
+            return _OCR_INSTANCE
+        try:
+            from PIL import Image
+            if not hasattr(Image, "ANTIALIAS"):
+                Image.ANTIALIAS = Image.Resampling.LANCZOS
+        except Exception:
+            pass
+        try:
+            import ddddocr
+            _OCR_INSTANCE = ddddocr.DdddOcr(show_ad=False)
+            return _OCR_INSTANCE
+        except Exception as e:
+            log(f"[ВНИМАНИЕ] Не удалось загрузить автокапчу ddddocr: {e}")
+            return None
+
+
+def _capture_captcha_png(page: Page, captcha_input, log: Callable[[str], None]) -> tuple[bytes | None, dict | None]:
+    """
+    Находит картинку капчи (svg, img, canvas) над полем ввода и снимает её в PNG.
+    Если тег скрыт — вырезает область прямо над полем «Введите текст с картинки».
+    """
+    try:
+        inp_box = captcha_input.bounding_box()
+    except Exception:
+        inp_box = None
+
+    if inp_box:
+        best_el = None
+        best_dist = 10**9
+        for tag in ("svg", "img", "canvas"):
+            locs = page.locator(tag)
+            try:
+                cnt = locs.count()
+            except Exception:
+                cnt = 0
+            for i in range(cnt):
+                el = locs.nth(i)
                 try:
-                    page.close(old_dlg)
+                    if not el.is_visible(timeout=150):
+                        continue
+                    b = el.bounding_box()
+                    if not b:
+                        continue
+                    if b["width"] < 55 or b["width"] > 420 or b["height"] < 20 or b["height"] > 150:
+                        continue
+                    if b["y"] + b["height"] <= inp_box["y"] + 15 and b["y"] >= inp_box["y"] - 160:
+                        if b["x"] + b["width"] > inp_box["x"] and b["x"] < inp_box["x"] + inp_box["width"]:
+                            dist = abs(inp_box["y"] - (b["y"] + b["height"]))
+                            if dist < best_dist:
+                                best_dist = dist
+                                best_el = (el, b)
+                except Exception:
+                    continue
+
+        if best_el is not None:
+            el, b = best_el
+            try:
+                return el.screenshot(type="png"), b
+            except Exception:
+                pass
+
+        try:
+            clip_x = max(0.0, inp_box["x"] + 12.0)
+            clip_y = max(0.0, inp_box["y"] - 86.0)
+            clip_w = max(100.0, inp_box["width"] - 68.0)
+            clip_h = 80.0
+            clip_box = {"x": clip_x, "y": clip_y, "width": clip_w, "height": clip_h}
+            png = page.screenshot(type="png", clip=clip_box)
+            return png, clip_box
+        except Exception as e:
+            log(f"-> Не удалось снять область капчи: {e}")
+
+    return None, None
+
+
+def _click_captcha_refresh(page: Page, img_box: dict | None) -> None:
+    """Нажимает кнопку обновления капчи (стрелка ↻ справа от картинки)."""
+    if not img_box:
+        return
+    try:
+        page.evaluate(
+            """({rx, cy}) => {
+                const btns = Array.from(document.querySelectorAll('button, [role="button"], a, svg, div'));
+                let best = null;
+                let bestDist = 1e9;
+                for (const el of btns) {
+                    if (el.offsetParent === null) continue;
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 12 || r.width > 65 || r.height < 12 || r.height > 65) continue;
+                    const cx = r.left + r.width / 2;
+                    const ey = r.top + r.height / 2;
+                    if (cx > rx - 10 && cx < rx + 180 && Math.abs(ey - cy) < 45) {
+                        const d = Math.hypot(cx - rx, ey - cy);
+                        if (d < bestDist) {
+                            bestDist = d;
+                            best = el;
+                        }
+                    }
+                }
+                if (best) best.click();
+            }""",
+            {"rx": img_box["x"] + img_box["width"], "cy": img_box["y"] + img_box["height"] / 2},
+        )
+    except Exception:
+        pass
+
+
+def _resolve_pickup_slot(
+    date_str: str,
+    time_from: str,
+    time_to: str,
+    log: Callable[[str], None],
+) -> tuple[str, str, str]:
+    """
+    Если забор сегодня и текущее время уже дошло до начала слота или прошло его —
+    сдвигает старт вверх с шагом 30 минут и сохраняет длительность (минимум 3 часа).
+    """
+    now = datetime.datetime.now()
+    today = now.date()
+
+    try:
+        target_date = datetime.datetime.strptime((date_str or "").strip(), "%d.%m.%Y").date()
+    except Exception:
+        target_date = today
+
+    def _to_min(val: str, default_m: int) -> int:
+        try:
+            h, m = map(int, (val or "").strip().split(":"))
+            if 0 <= h <= 23 and 0 <= m <= 59:
+                return h * 60 + m
+        except Exception:
+            pass
+        return default_m
+
+    def _fmt(m: int) -> str:
+        return f"{m // 60:02d}:{m % 60:02d}"
+
+    start_m = _to_min(time_from, 12 * 60)
+    end_m = _to_min(time_to, 15 * 60)
+    duration = max(180, end_m - start_m)
+
+    if target_date <= today:
+        target_date = today
+        now_m = now.hour * 60 + now.minute
+        if now_m >= start_m:
+            next_start = ((now_m // 30) + 1) * 30
+            next_end = next_start + duration
+            if next_end > 21 * 60:
+                target_date = today + datetime.timedelta(days=1)
+                next_start = 12 * 60
+                next_end = 15 * 60
+                log(
+                    f"-> Текущее время {now.strftime('%H:%M')} — переношу забор на завтра "
+                    f"{target_date.strftime('%d.%m.%Y')} 12:00-15:00"
+                )
+            else:
+                log(
+                    f"-> Автосдвиг времени забора (сейчас {now.strftime('%H:%M')}): "
+                    f"{_fmt(next_start)} - {_fmt(next_end)}"
+                )
+            return target_date.strftime("%d.%m.%Y"), _fmt(next_start), _fmt(next_end)
+
+    return target_date.strftime("%d.%m.%Y"), _fmt(start_m), _fmt(start_m + duration)
+
+
+def _close_autocomplete(page: Page) -> None:
+    """Закрывает всплывающие подсказки автозаполнения (ФИО/компании), чтобы они не перекрывали поле «Телефон»."""
+    try:
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(150)
+        page.evaluate("() => { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); }")
+        page.wait_for_timeout(150)
+    except Exception:
+        pass
+
+
+def _ensure_old_design(page: Page, log: Callable[[str], None]) -> bool:
+    """
+    Если СДЭК открыл новый дизайн (/delivery/desktop с кнопкой «Вернуть старый дизайн»),
+    автоматически переключает обратно на классическую форму «О заказе».
+    """
+    try:
+        url = (page.url or "").lower()
+        btn_loc = page.get_by_text("Вернуть старый дизайн", exact=False).first
+        is_new_design = ("/delivery/desktop" in url) or btn_loc.is_visible(timeout=500)
+        if not is_new_design:
+            return False
+
+        log("-> СДЭК открыл новый дизайн — нажимаю «Вернуть старый дизайн»...")
+        clicked = False
+        try:
+            if btn_loc.is_visible(timeout=1500):
+                btn_loc.scroll_into_view_if_needed(timeout=1500)
+                btn_loc.click(force=True, timeout=3000)
+                clicked = True
+        except Exception:
+            pass
+
+        if not clicked:
+            clicked = bool(
+                page.evaluate(
+                    """() => {
+                        const els = Array.from(document.querySelectorAll('button, a, div, span'));
+                        for (const el of els) {
+                            if (el.offsetParent === null || el.children.length > 3) continue;
+                            const t = (el.innerText || el.textContent || '').toLowerCase();
+                            if (t.includes('вернуть старый дизайн')) {
+                                el.click();
+                                return true;
+                            }
+                        }
+                        return false;
+                    }"""
+                )
+            )
+
+        if clicked:
+            page.wait_for_timeout(1500)
+            for confirm_txt in ("Вернуть старый дизайн", "Перейти", "Пропустить", "Да", "Хорошо"):
+                try:
+                    cbtn = page.get_by_role("button", name=re.compile(confirm_txt, re.IGNORECASE)).last
+                    if cbtn.is_visible(timeout=400):
+                        cbtn.click(force=True, timeout=2000)
+                        page.wait_for_timeout(1000)
+                        break
+                except Exception:
+                    pass
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _section_prefix(section_title: str) -> list[str]:
+    """Возвращает XPath-префиксы заголовка секции (минуя левое меню навигации)."""
+    return [
+        f"//*[self::h1 or self::h2 or self::h3 or self::h4][normalize-space(.)='{section_title}']",
+        f"(//*[normalize-space(.)='{section_title}'])[last()]",
+    ]
+
+
+def _fill_locator(loc, value: str, clear: bool = True, press_tab: bool = False) -> bool:
+    try:
+        loc.scroll_into_view_if_needed(timeout=2000)
+        if not loc.is_visible(timeout=1500):
+            return False
+        loc.click()
+        if clear:
+            loc.press("ControlOrMeta+A")
+            loc.press("Backspace")
+        loc.fill(str(value))
+        if press_tab:
+            loc.press("Tab")
+        return True
+    except Exception:
+        return False
+
+
+def _fill_after_label(
+    page: Page,
+    field_text: str,
+    value: str,
+    section_title: str | None = None,
+    tag: str = "input",
+    press_tab: bool = False,
+) -> bool:
+    """Находит первое активное поле ввода строго после подписи field_text (с учётом переносов строк)."""
+    if not value:
+        return False
+
+    cond = (
+        "not(@type='hidden') and not(@type='checkbox') and not(@type='radio') and not(@disabled) and not(@readonly)"
+        if tag == "input"
+        else "not(@disabled)"
+    )
+    xpaths = []
+    if section_title:
+        for pref in _section_prefix(section_title):
+            xpaths.append(
+                f"xpath={pref}/following::*[contains(normalize-space(.), '{field_text}') and not(descendant::input)][1]/following::{tag}[{cond}][1]"
+            )
+            xpaths.append(
+                f"xpath={pref}/following::*[contains(text(), '{field_text}')][1]/following::{tag}[{cond}][1]"
+            )
+    else:
+        xpaths.append(
+            f"xpath=//*[contains(normalize-space(.), '{field_text}') and not(descendant::input)][1]/following::{tag}[{cond}][1]"
+        )
+        xpaths.append(f"xpath=//*[contains(text(), '{field_text}')][1]/following::{tag}[{cond}][1]")
+
+    for xp in xpaths:
+        if _fill_locator(page.locator(xp).first, value, press_tab=press_tab):
+            return True
+    return False
+
+
+def _fill_cargo_description(page: Page, description: str, log: Callable[[str], None]) -> bool:
+    """Железобетонно заполняет '* Описание груза' (и input, и textarea)."""
+    desc = (description or "ПЛАТЫ").strip()
+
+    try:
+        found = page.evaluate(
+            """() => {
+                const all = Array.from(document.querySelectorAll('*'));
+                const labelEl = all.find(el => {
+                    if (el.children.length > 2) return false;
+                    const t = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                    return t.includes('описание') && t.includes('груза');
+                });
+                if (!labelEl) return false;
+
+                let parent = labelEl.parentElement;
+                for (let i = 0; i < 5 && parent; i++) {
+                    const field = parent.querySelector('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([disabled]), textarea:not([disabled])');
+                    if (field && field.offsetParent !== null) {
+                        field.scrollIntoView({block: 'center'});
+                        field.focus();
+                        field.click();
+                        return true;
+                    }
+                    parent = parent.parentElement;
+                }
+                return false;
+            }"""
+        )
+        if found:
+            page.wait_for_timeout(200)
+            page.keyboard.press("ControlOrMeta+A")
+            page.keyboard.press("Backspace")
+            page.keyboard.type(desc, delay=35)
+            page.keyboard.press("Tab")
+            page.wait_for_timeout(400)
+            log(f"-> Описание груза вписано: {desc}")
+            return True
+    except Exception:
+        pass
+
+    try:
+        for _ in range(5):
+            page.keyboard.press("Tab")
+            page.wait_for_timeout(150)
+            is_target = page.evaluate(
+                """() => {
+                    const el = document.activeElement;
+                    if (!el) return false;
+                    const tag = el.tagName;
+                    if (tag !== 'INPUT' && tag !== 'TEXTAREA') return false;
+                    const t = (el.type || '').toLowerCase();
+                    if (t === 'checkbox' || t === 'radio' || t === 'button') return false;
+                    return (el.value || '').trim() === '';
+                }"""
+            )
+            if is_target:
+                page.keyboard.type(desc, delay=35)
+                page.keyboard.press("Tab")
+                page.wait_for_timeout(400)
+                log(f"-> Описание груза вписано (через Tab): {desc}")
+                return True
+    except Exception:
+        pass
+
+    for tag in ("input", "textarea"):
+        if _fill_after_label(page, "Описание", desc, section_title="Товары", tag=tag, press_tab=True):
+            log(f"-> Описание груза вписано ({tag}): {desc}")
+            return True
+
+    log("[ВНИМАНИЕ] Не удалось найти поле «Описание груза»!")
+    return False
+
+
+def _select_tariff_door_to_pvz(page: Page, tariff_name: str, log: Callable[[str], None]) -> None:
+    """Жёстко выбирает: Откуда = КУРЬЕР ЗАБЕРЁТ ПО АДРЕСУ, Куда = В ПВЗ, и проверяет переход на дверь-склад."""
+    log("8. Выбираю тариф: КУРЬЕР ЗАБЕРЁТ ПО АДРЕСУ -> В ПВЗ...")
+
+    def _click_by_regex(pattern_str: str) -> bool:
+        rx = re.compile(pattern_str, re.IGNORECASE)
+        try:
+            loc = page.get_by_text(rx).first
+            loc.scroll_into_view_if_needed(timeout=2000)
+            if loc.is_visible(timeout=2000):
+                loc.click(force=True, timeout=3000)
+                return True
+        except Exception:
+            pass
+
+        try:
+            return bool(
+                page.evaluate(
+                    """(pat) => {
+                        const re = new RegExp(pat, 'i');
+                        const els = Array.from(document.querySelectorAll('button, [role="tab"], [role="radio"], label, div, span'));
+                        for (const el of els) {
+                            if (el.offsetParent === null || el.children.length > 2) continue;
+                            const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                            if (re.test(txt)) {
+                                el.scrollIntoView({block: 'center'});
+                                el.click();
+                                return true;
+                            }
+                        }
+                        return false;
+                    }""",
+                    pattern_str,
+                )
+            )
+        except Exception:
+            return False
+
+    switched = False
+    for attempt in range(3):
+        _click_by_regex(r"^\s*курьер\s+забер[её]т\s+по\s+адресу\s*$")
+        page.wait_for_timeout(500)
+        _click_by_regex(r"^\s*в\s+пвз\s*$")
+        page.wait_for_timeout(1500)
+
+        try:
+            has_door_sklad = page.evaluate(
+                """() => ((document.body && document.body.innerText) || '').toLowerCase().includes('дверь-склад')"""
+            )
+            if has_door_sklad:
+                switched = True
+                log("-> Режим «Курьер заберёт по адресу -> В ПВЗ» подтверждён (дверь-склад).")
+                break
+        except Exception:
+            pass
+        log(f"-> Повторно переключаю «Курьер заберёт по адресу -> В ПВЗ» (попытка {attempt + 2})...")
+
+    if not switched:
+        log("[ВНИМАНИЕ] Не удалось подтвердить переключение на «дверь-склад».")
+
+    target_tariff = (tariff_name or "Экспресс дверь-склад").strip()
+    if not _safe_click_text(page, target_tariff, timeout=4000):
+        _safe_click_text(page, "Экспресс дверь-склад", timeout=4000)
+    page.wait_for_timeout(1200)
+
+
+def _fill_declared_value(page: Page, value: str, log: Callable[[str], None]) -> bool:
+    """Заполняет 'Дополнительный сбор за объявленную стоимость'."""
+    val = str(value or "").strip()
+    if not val:
+        return False
+
+    try:
+        focused = page.evaluate(
+            """() => {
+                const all = Array.from(document.querySelectorAll('*'));
+                const titleEl = all.find(el => {
+                    if (el.children.length > 2) return false;
+                    const t = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                    return t.includes('дополнительный сбор за объявленную стоимость');
+                });
+                if (!titleEl) return false;
+
+                let box = titleEl.parentElement;
+                for (let i = 0; i < 6 && box; i++) {
+                    const inp = box.querySelector('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])');
+                    if (inp && inp.offsetParent !== null) {
+                        if (inp.disabled) {
+                            const cb = box.querySelector('input[type="checkbox"], [role="checkbox"]');
+                            if (cb) cb.click();
+                        }
+                        inp.scrollIntoView({block: 'center'});
+                        inp.focus();
+                        inp.click();
+                        return true;
+                    }
+                    box = box.parentElement;
+                }
+                return false;
+            }"""
+        )
+        if focused:
+            page.wait_for_timeout(250)
+            page.keyboard.press("ControlOrMeta+A")
+            page.keyboard.press("Backspace")
+            page.keyboard.type(val, delay=35)
+            page.keyboard.press("Tab")
+            page.wait_for_timeout(400)
+            log(f"-> Объявленная стоимость вписана: {val}")
+            return True
+    except Exception:
+        pass
+
+    try:
+        xp = "xpath=//*[contains(normalize-space(.), 'объявленная стоимость') and not(descendant::input)][1]/preceding::input[not(@type='hidden') and not(@type='checkbox') and not(@disabled)][1]"
+        if _fill_locator(page.locator(xp).first, val, press_tab=True):
+            log(f"-> Объявленная стоимость вписана (XPath): {val}")
+            return True
+    except Exception:
+        pass
+
+    log("[ВНИМАНИЕ] Не удалось вписать объявленную стоимость!")
+    return False
+
+
+def _select_pickup_time(page: Page, time_from: str, time_to: str, log: Callable[[str], None]) -> None:
+    """
+    Находит два поля времени забора напрямую по их реальным селекторам СДЭК:
+    input[data-testid*="senderCourierTimepickersArrivalTime"] / input.uikit-input-control[placeholder="--:--"],
+    открывает выпадающую сетку кликом по цифрам (мимо крестика) и выбирает нужное время.
+    """
+    if not time_from and not time_to:
+        return
+
+    try:
+        page.keyboard.press("Escape")
+    except Exception:
+        pass
+    page.wait_for_timeout(800)
+
+    def _to_min(t_str: str) -> int:
+        try:
+            h, m = map(int, t_str.strip().split(":"))
+            return h * 60 + m
+        except Exception:
+            return -1
+
+    def _fmt_min(m: int) -> str:
+        return f"{m // 60:02d}:{m % 60:02d}"
+
+    def _find_two_time_inputs():
+        selectors = [
+            "input[data-testid*='senderCourierTimepickersArrivalTime']",
+            "input[data-testid*='senderCourierTimepickers'][placeholder='--:--']",
+            "input.uikit-input-control[placeholder='--:--']",
+        ]
+        for sel in selectors:
+            loc = page.locator(sel)
+            cnt = loc.count()
+            vis = []
+            for i in range(cnt):
+                el = loc.nth(i)
+                try:
+                    if el.is_visible(timeout=300):
+                        vis.append(el)
+                        if len(vis) == 2:
+                            return vis
+                except Exception:
+                    continue
+        return []
+
+    def _read_val(inp) -> str:
+        try:
+            return (inp.input_value() or "").strip()
+        except Exception:
+            return ""
+
+    def _read_popup_options(inp_box: dict) -> list[dict]:
+        """Считывает все доступные ячейки времени ЧЧ:ММ из открывшейся сетки (сверху или снизу от поля)."""
+        try:
+            return page.evaluate(
+                """({cx, cy}) => {
+                    const isVis = (el) => {
+                        const s = window.getComputedStyle(el);
+                        if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity) === 0) return false;
+                        if (s.pointerEvents === 'none') return false;
+                        const r = el.getBoundingClientRect();
+                        return r.width >= 15 && r.height >= 12;
+                    };
+                    const all = Array.from(document.querySelectorAll('div, span, li, button, td, a, p'));
+                    const opts = [];
+                    for (const el of all) {
+                        if (el.tagName === 'INPUT' || !isVis(el)) continue;
+                        const txt = (el.innerText || el.textContent || '').trim();
+                        if (!/^\\d{2}:\\d{2}$/.test(txt)) continue;
+                        const hasChild = Array.from(el.children).some(
+                            c => (c.innerText || c.textContent || '').trim() === txt
+                        );
+                        if (hasChild) continue;
+                        const cls = (el.className || '').toString().toLowerCase();
+                        if (el.disabled || cls.includes('disabled') || cls.includes('inactive')) continue;
+                        const r = el.getBoundingClientRect();
+                        const ox = r.left + r.width / 2;
+                        const oy = r.top + r.height / 2;
+                        if (Math.abs(ox - cx) > 450 || Math.abs(oy - cy) > 450) continue;
+                        opts.push({val: txt, x: ox, y: oy});
+                    }
+                    const byVal = new Map();
+                    for (const o of opts) byVal.set(o.val, o);
+                    return Array.from(byVal.values());
+                }""",
+                {"cx": inp_box["x"] + inp_box["width"] / 2, "cy": inp_box["y"] + inp_box["height"] / 2},
+            ) or []
+        except Exception:
+            return []
+
+    def _open_and_pick(inp, desired_time: str) -> str | None:
+        if not desired_time:
+            return desired_time
+        if _read_val(inp) == desired_time:
+            return desired_time
+
+        try:
+            inp.evaluate("el => el.scrollIntoView({block: 'center'})")
+            page.wait_for_timeout(200)
+            box = inp.bounding_box()
+        except Exception:
+            return None
+
+        if not box:
+            return None
+
+        inp.click(position={"x": min(22, box["width"] * 0.25), "y": box["height"] / 2}, timeout=2500)
+        page.wait_for_timeout(550)
+        opts = _read_popup_options(box)
+
+        if len(opts) < 2:
+            page.mouse.click(box["x"] + box["width"] + 16, box["y"] + box["height"] / 2)
+            page.wait_for_timeout(550)
+            opts = _read_popup_options(box)
+
+        if opts:
+            desired_m = _to_min(desired_time)
+            chosen = next((o for o in opts if o["val"] == desired_time), None)
+            if chosen is None and desired_m >= 0:
+                opts_sorted = sorted(opts, key=lambda o: _to_min(o["val"]))
+                chosen = next((o for o in opts_sorted if _to_min(o["val"]) >= desired_m), opts_sorted[-1])
+                log(
+                    f"-> В сетке нет {desired_time} (доступно: {opts_sorted[0]['val']}..{opts_sorted[-1]['val']}), "
+                    f"выбираю {chosen['val']}"
+                )
+
+            if chosen:
+                page.mouse.click(chosen["x"], chosen["y"])
+                page.wait_for_timeout(500)
+                if _read_val(inp) == chosen["val"]:
+                    return chosen["val"]
+
+        try:
+            inp.click(position={"x": min(22, box["width"] * 0.25), "y": box["height"] / 2}, timeout=2000)
+            page.wait_for_timeout(150)
+            page.keyboard.press("ControlOrMeta+A")
+            page.keyboard.press("Backspace")
+            page.keyboard.type(desired_time.replace(":", ""), delay=45)
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(400)
+            if _read_val(inp) == desired_time:
+                return desired_time
+        except Exception:
+            pass
+
+        return None
+
+    for attempt in range(3):
+        inps = _find_two_time_inputs()
+        if len(inps) < 2:
+            log(f"-> Попытка {attempt + 1}: поля времени (uikit-input-control) не найдены, жду...")
+            page.wait_for_timeout(800)
+            continue
+
+        inp_from, inp_to = inps[0], inps[1]
+        cur_from = _read_val(inp_from)
+        cur_to = _read_val(inp_to)
+        if attempt == 0:
+            log(f"-> Найдены поля времени СДЭК: {cur_from or '?'} - {cur_to or '?'}")
+
+        if cur_from == time_from and cur_to == time_to:
+            log(f"-> Время забора подтверждено: {cur_from} - {cur_to}")
+            return
+
+        if _to_min(time_to) > _to_min(cur_to) >= 0:
+            _open_and_pick(inp_to, time_to)
+            page.wait_for_timeout(350)
+            _open_and_pick(inp_from, time_from)
+        else:
+            picked_from = _open_and_pick(inp_from, time_from)
+            page.wait_for_timeout(350)
+            if picked_from and _to_min(picked_from) > _to_min(time_from):
+                time_from = picked_from
+                time_to = _fmt_min(_to_min(picked_from) + 180)
+            _open_and_pick(inp_to, time_to)
+
+        v1 = _read_val(inp_from)
+        v2 = _read_val(inp_to)
+        if v1 == time_from and v2 == time_to:
+            log(f"-> Время забора установлено и подтверждено: {v1} - {v2}")
+            return
+
+        log(f"-> Попытка {attempt + 1}: сейчас в полях {v1 or '?'} - {v2 or '?'}, нужно {time_from} - {time_to}...")
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(450)
+
+    inps_end = _find_two_time_inputs()
+    v1 = _read_val(inps_end[0]) if len(inps_end) > 0 else "?"
+    v2 = _read_val(inps_end[1]) if len(inps_end) > 1 else "?"
+    log(f"[ВНИМАНИЕ] Итоговое время в СДЭК: {v1} - {v2} (ожидалось {time_from} - {time_to})")
+
+
+def _select_pvz_on_cdek(page: Page, pvz_code: str, pvz_address: str, log: Callable[[str], None]) -> bool:
+    """
+    Открывает поиск ПВЗ, вводит адрес или точный код и выбирает строго нужный пункт:
+    код проверяется с границами слова (чтобы TLT8 никогда не выбрал TLT81 или TLT87),
+    с приоритетом на совпадение и кода, и адреса.
+    """
+    code = (pvz_code or "").strip()
+    addr = (pvz_address or "").strip()
+    if not code and not addr:
+        return False
+
+    short_addr = re.sub(
+        r"^(ул\.?|улица|пр-т\.?|проспект|б-р\.?|бульвар|ш\.?|шоссе)\s*",
+        "",
+        addr,
+        flags=re.IGNORECASE,
+    ).strip()
+
+    addr_tokens = [
+        tok
+        for tok in re.sub(r"[^a-zа-я0-9]+", " ", short_addr.lower().replace("ё", "е")).split()
+        if tok and tok not in {"ул", "улица", "д", "дом", "пр", "проспект", "корп", "к", "стр", "пом", "оф"}
+    ]
+
+    log(f"11. Выбираю ПВЗ: {code or short_addr} ({addr})...")
+
+    search_selectors = [
+        "input[placeholder*='Поиск по ПВЗ' i]",
+        "input[placeholder*='постамат' i]",
+        "input[placeholder*='пункт' i]",
+        "input[placeholder*='Поиск' i]",
+        "input[placeholder*='адрес' i]",
+        "input[placeholder*='улиц' i]",
+        "[role='dialog'] input[type='text']",
+        ".modal input[type='text']",
+    ]
+
+    def _find_visible_search_input():
+        for sel in search_selectors:
+            try:
+                inp = page.locator(sel).last
+                if inp.is_visible(timeout=500):
+                    return inp
+            except Exception:
+                continue
+        return None
+
+    pvz_inp = _find_visible_search_input()
+    if pvz_inp is None:
+        for sel in (
+            "xpath=//*[contains(normalize-space(.), 'Доставить в ПВЗ')][last()]/following::*[normalize-space(.)='ИЗМЕНИТЬ' or normalize-space(.)='Изменить' or normalize-space(.)='ВЫБРАТЬ ПВЗ' or normalize-space(.)='Выбрать'][1]",
+            "button:has-text('ИЗМЕНИТЬ')",
+            "text=ИЗМЕНИТЬ",
+        ):
+            try:
+                btn = page.locator(sel).first
+                btn.scroll_into_view_if_needed(timeout=2000)
+                if btn.is_visible(timeout=1500):
+                    btn.click(force=True, timeout=3000)
+                    page.wait_for_timeout(1500)
+                    break
+            except Exception:
+                continue
+        pvz_inp = _find_visible_search_input()
+
+    if pvz_inp is None:
+        log("[ВНИМАНИЕ] Поле поиска ПВЗ в СДЭК не найдено.")
+        return False
+
+    def _try_search_and_pick(query_str: str) -> bool:
+        try:
+            pvz_inp.scroll_into_view_if_needed(timeout=2000)
+            pvz_inp.click()
+            pvz_inp.press("ControlOrMeta+A")
+            pvz_inp.press("Backspace")
+            pvz_inp.type(query_str, delay=40)
+        except Exception as e:
+            log(f"[ВНИМАНИЕ] Ошибка ввода в поиск ПВЗ: {e}")
+            return False
+
+        page.wait_for_timeout(1800)
+
+        try:
+            picked = page.evaluate(
+                """({code, addrTokens}) => {
+                    const norm = (s) => (s || '').toLowerCase().replace(/ё/g, 'е').replace(/\\s+/g, ' ').trim();
+                    const esc = (s) => s.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');
+                    const codeRe = code ? new RegExp('(^|[^a-zа-я0-9])' + esc(norm(code)) + '([^a-zа-я0-9]|$)', 'i') : null;
+
+                    const els = Array.from(document.querySelectorAll(
+                        'li, [role="option"], [class*="pvz" i], [class*="office" i], [class*="item" i], [class*="point" i], div, span'
+                    ));
+
+                    let bestEl = null;
+                    let bestScore = -1;
+
+                    for (let i = els.length - 1; i >= 0; i--) {
+                        const el = els[i];
+                        if (el.offsetParent === null || el.tagName === 'INPUT') continue;
+                        if (el.children.length > 5) continue;
+                        const rawTxt = (el.innerText || el.textContent || '').trim();
+                        if (!rawTxt || rawTxt.length > 240) continue;
+                        const txt = norm(rawTxt);
+
+                        const hasExactCode = codeRe ? codeRe.test(txt) : false;
+                        let addrHits = 0;
+                        for (const tok of addrTokens) {
+                            if (txt.includes(tok)) addrHits++;
+                        }
+                        const hasAllAddr = addrTokens.length > 0 && addrHits === addrTokens.length;
+
+                        let score = 0;
+                        if (hasExactCode && hasAllAddr) score = 100;
+                        else if (hasExactCode && addrHits > 0) score = 90 + addrHits;
+                        else if (hasExactCode) score = 80;
+                        else if (hasAllAddr) score = 70;
+                        else if (addrTokens.length >= 2 && addrHits >= addrTokens.length - 1) score = 50 + addrHits;
+
+                        if (score > bestScore) {
+                            bestScore = score;
+                            bestEl = el;
+                        }
+                    }
+
+                    if (bestEl && bestScore >= 50) {
+                        bestEl.scrollIntoView({block: 'center'});
+                        bestEl.click();
+                        return true;
+                    }
+                    return false;
+                }""",
+                {"code": code, "addrTokens": addr_tokens},
+            )
+            return bool(picked)
+        except Exception:
+            return False
+
+    queries = []
+    if short_addr:
+        queries.append(short_addr)
+    if code and code not in queries:
+        queries.append(code)
+
+    picked_item = False
+    for q in queries:
+        if _try_search_and_pick(q):
+            picked_item = True
+            break
+
+    page.wait_for_timeout(1000)
+
+    for btn_text in ("ВЫБРАТЬ", "Выбрать", "Выбрать пункт"):
+        try:
+            btn = page.get_by_role("button", name=btn_text, exact=False).last
+            if btn.is_visible(timeout=1200):
+                btn.click(force=True, timeout=2500)
+                page.wait_for_timeout(800)
+                log(f"-> ПВЗ выбран: {code or short_addr} ({addr})")
+                return True
+        except Exception:
+            pass
+
+    if picked_item:
+        log(f"-> ПВЗ выбран из списка: {code or short_addr} ({addr})")
+        return True
+
+    log(f"[ВНИМАНИЕ] Не удалось выбрать ПВЗ «{code or short_addr}».")
+    return False
+
+
+def _fill_order_comment(page: Page, comment: str, log: Callable[[str], None]) -> bool:
+    """Надёжно заполняет textarea в блоке 'Комментарий к заказу' (например, 'УПД')."""
+    text = (comment or "").strip()
+    if not text:
+        return False
+
+    try:
+        focused = page.evaluate(
+            """() => {
+                const all = Array.from(document.querySelectorAll('h1, h2, h3, h4, div, label, span'));
+                const titleEl = all.find(el => {
+                    if (el.children.length > 1) return false;
+                    const t = (el.innerText || el.textContent || '').trim().toLowerCase();
+                    return t === 'комментарий к заказу';
+                });
+                if (titleEl) {
+                    let box = titleEl.parentElement;
+                    for (let i = 0; i < 4 && box; i++) {
+                        const ta = box.querySelector('textarea:not([disabled])');
+                        if (ta && ta.offsetParent !== null) {
+                            ta.scrollIntoView({block: 'center'});
+                            ta.focus();
+                            ta.click();
+                            return true;
+                        }
+                        box = box.parentElement;
+                    }
+                }
+                const tas = Array.from(document.querySelectorAll('textarea:not([disabled])')).filter(el => el.offsetParent !== null);
+                if (tas.length > 0) {
+                    const lastTa = tas[tas.length - 1];
+                    lastTa.scrollIntoView({block: 'center'});
+                    lastTa.focus();
+                    lastTa.click();
+                    return true;
+                }
+                return false;
+            }"""
+        )
+        if focused:
+            page.wait_for_timeout(200)
+            page.keyboard.press("ControlOrMeta+A")
+            page.keyboard.press("Backspace")
+            page.keyboard.type(text, delay=35)
+            page.keyboard.press("Tab")
+            page.wait_for_timeout(400)
+            log(f"-> Комментарий к заказу вписан: {text}")
+            return True
+    except Exception:
+        pass
+
+    try:
+        ta = page.locator("textarea").last
+        if _fill_locator(ta, text, press_tab=True):
+            log(f"-> Комментарий к заказу вписан (textarea): {text}")
+            return True
+    except Exception:
+        pass
+
+    log("[ВНИМАНИЕ] Не удалось вписать комментарий к заказу!")
+    return False
+
+
+def _download_waybill_from_order_list(
+    page: Page,
+    context,
+    copies: int,
+    log: Callable[[str], None],
+    known_tracks: set[str],
+    order: dict,
+    expected_track: str = "",
+    slot_id: int = 1,
+) -> tuple[str | None, str]:
+    """
+    Переходит в Список заказов -> находит СТРОГО НОВЫЙ заказ ЭТОГО получателя:
+    1) НИКОГДА не хватает старые треки (history.json / preexisting / _CLAIMED_TRACKS);
+    2) Перехватывает JSON-данные списка заказов и сверяет получателя/телефон/ПВЗ —
+       если трек принадлежит чужому клиенту, НАМЕРТВО блокирует его;
+    3) Нет никакого отката на первую строку — если нового заказа нет, отменяет печать.
+    """
+    log("14. Перехожу в «Список заказов» для печати накладной (3 копии)...")
+    city_to = order.get("city_to", "")
+    city_short = re.sub(r"\s+", " ", (city_to or "").split(",")[0].lower().replace("ё", "е")).strip()
+
+    order_meta_map: dict[str, str] = {}
+
+    def on_list_response(response):
+        try:
+            url = (response.url or "").lower()
+            if "cdek.ru" not in url:
+                return
+            ct = (response.headers.get("content-type") or "").lower()
+            if "json" not in ct or response.status != 200:
+                return
+            if not any(k in url for k in ("order", "history", "list", "search", "waybill", "graphql")):
+                return
+            body = response.json()
+            _collect_order_meta_from_json(body, order_meta_map)
+        except Exception:
+            pass
+
+    clicked_dots = False
+    track_number = ""
+
+    page.on("response", on_list_response)
+    try:
+        for attempt in range(1, 4):
+            try:
+                page.goto("https://lk.cdek.ru/order-history", wait_until="domcontentloaded", timeout=30000)
+            except Exception:
+                _safe_click_text(page, "Список заказов", timeout=4000)
+
+            page.wait_for_timeout(2500)
+            _dismiss_popups_once(page, log)
+
+            try:
+                page.wait_for_selector("text=Создан", timeout=12000)
+            except Exception:
+                pass
+            page.wait_for_timeout(1200)
+
+            with _TRACK_LOCK:
+                now_ts = time.time()
+                expired = [k for k, ts in _CLAIMED_TRACKS.items() if now_ts - ts > 86400]
+                for k in expired:
+                    _CLAIMED_TRACKS.pop(k, None)
+
+                with _HISTORY_LOCK:
+                    disk_tracks = _load_history_tracks_unlocked()
+
+                blocked = set(known_tracks) | disk_tracks | set(_CLAIMED_TRACKS.keys())
+                if expected_track:
+                    blocked.discard(expected_track)
+
+                # Отсекаем треки, которые по JSON API СДЭК точно принадлежат ДРУГОМУ получателю
+                mismatched_tracks: set[str] = set()
+                for tr_k, meta_txt in list(order_meta_map.items()):
+                    if tr_k in blocked:
+                        continue
+                    if not _meta_matches_order(meta_txt, order):
+                        mismatched_tracks.add(tr_k)
+                if mismatched_tracks:
+                    blocked |= mismatched_tracks
+
+                try:
+                    res = page.evaluate(
+                        """({cityShort, blockedTracks, expectedTrack}) => {
+                            const norm = (s) => (s || '').toLowerCase().replace(/ё/g, 'е').replace(/\\s+/g, ' ').trim();
+                            const blocked = new Set(blockedTracks || []);
+                            const rows = Array.from(document.querySelectorAll('tbody tr, [class*="order-row" i], [class*="table-row" i]'))
+                                .filter(r => r.offsetParent !== null && /\\d{9,}/.test(r.innerText || ''));
+                            if (rows.length === 0) return {clicked: false, track: '', found: false};
+
+                            const parsed = rows.slice(0, 20).map((row, idx) => {
+                                const raw = row.innerText || '';
+                                const low = norm(raw);
+                                const m = raw.match(/\\b(\\d{9,12})\\b/);
+                                const track = m ? m[1] : '';
+                                const isCreated = low.includes('создан');
+                                const hasCity = cityShort ? low.includes(cityShort) : false;
+                                const isNew = Boolean(track) && !blocked.has(track);
+                                return {row, track, isCreated, hasCity, isNew, idx};
+                            });
+
+                            let target = null;
+                            if (expectedTrack) {
+                                target = parsed.find(r => r.track === expectedTrack && r.isNew) || null;
+                            } else {
+                                target =
+                                    parsed.find(r => r.isNew && r.isCreated && r.hasCity) ||
+                                    parsed.find(r => r.isNew && r.isCreated) ||
+                                    parsed.find(r => r.isNew && r.hasCity) ||
+                                    parsed.find(r => r.isNew) ||
+                                    null;
+                            }
+
+                            if (!target) {
+                                return {clicked: false, track: '', found: false};
+                            }
+
+                            const row = target.row;
+                            const track = target.track;
+                            const btns = Array.from(row.querySelectorAll('button, [role="button"], svg, [class*="menu" i], [class*="more" i], [class*="dots" i]'))
+                                .filter(el => el.offsetParent !== null);
+                            if (btns.length > 0) {
+                                let rightmost = btns[0];
+                                let maxRight = rightmost.getBoundingClientRect().right;
+                                for (const b of btns) {
+                                    const r = b.getBoundingClientRect().right;
+                                    if (r >= maxRight) {
+                                        maxRight = r;
+                                        rightmost = b;
+                                    }
+                                }
+                                rightmost.scrollIntoView({block: 'center'});
+                                rightmost.click();
+                                return {clicked: true, track: track, found: true};
+                            }
+                            return {clicked: false, track: track, found: true};
+                        }""",
+                        {
+                            "cityShort": city_short,
+                            "blockedTracks": list(blocked),
+                            "expectedTrack": expected_track,
+                        },
+                    )
+                    if isinstance(res, dict) and res.get("found"):
+                        clicked_dots = bool(res.get("clicked"))
+                        track_number = str(res.get("track") or "").strip()
+                        if track_number:
+                            _CLAIMED_TRACKS[track_number] = time.time()
+                        break
                 except Exception:
                     pass
 
-            def close_err_dlg(_=None):
-                with ui_lock:
-                    failed_orders_state["items"].clear()
-                    cur = failed_orders_state.get("dlg")
-                    failed_orders_state["dlg"] = None
-                    if cur is not None:
+            if attempt < 3:
+                log(f"-> Новый заказ ещё не появился в списке (попытка {attempt}/3), обновляю страницу...")
+                page.wait_for_timeout(2000)
+    finally:
+        try:
+            page.remove_listener("response", on_list_response)
+        except Exception:
+            pass
+
+    if not track_number:
+        log("[ОШИБКА] Новый заказ не появился в «Списке заказов» СДЭК! Печать ЗАПРЕЩЕНА — чужую накладную не печатаю.")
+        return None, ""
+
+    log(f"-> Найден и проверен новый трек-номер заказа: {track_number}")
+
+    if not clicked_dots:
+        log("[ОШИБКА] Не удалось нажать три точки у нового заказа — печать не выполнена.")
+        return None, track_number
+
+    page.wait_for_timeout(800)
+
+    log("-> Выбираю «Распечатать документы»...")
+    if not _safe_click_text(page, "Распечатать документы", timeout=4000):
+        log("[ОШИБКА] Пункт «Распечатать документы» не найден — накладная не распечатана.")
+        return None, track_number
+
+    page.wait_for_timeout(1200)
+
+    log(f"-> Выставляю «Накладная» — количество копий: {copies}...")
+    _safe_click_text(page, "Накладная", timeout=2000)
+    page.wait_for_timeout(300)
+
+    if not _fill_after_label(page, "Количество копий", str(copies), press_tab=True):
+        try:
+            inp = page.locator("input[type='number'], [role='dialog'] input, .modal input").first
+            _fill_locator(inp, str(copies), press_tab=True)
+        except Exception:
+            pass
+
+    page.wait_for_timeout(400)
+
+    log("-> Нажимаю «РАСПЕЧАТАТЬ» и перехватываю PDF...")
+    pdf_url = None
+    new_page = None
+    try:
+        with context.expect_page(timeout=25000) as new_page_info:
+            if not _safe_click_text(page, "РАСПЕЧАТАТЬ", timeout=4000, exact=True):
+                _safe_click_text(page, "Распечатать", timeout=4000)
+        new_page = new_page_info.value
+        new_page.wait_for_load_state("domcontentloaded", timeout=20000)
+        page.wait_for_timeout(1000)
+        pdf_url = new_page.url
+    except Exception as e:
+        log(f"[ОШИБКА] Новая вкладка с PDF не открылась: {e}")
+        return None, track_number
+
+    if not pdf_url:
+        return None, track_number
+
+    try:
+        resp = context.request.get(pdf_url, timeout=30000)
+        if resp.ok:
+            body = resp.body()
+            filename = f"cdek_waybill_{track_number}_{int(time.time())}_w{slot_id}.pdf"
+            pdf_path = os.path.join(DOWNLOADS_DIR, filename)
+            with open(pdf_path, "wb") as f:
+                f.write(body)
+            log(f"-> PDF накладной ({copies} коп.) сохранён: {filename}")
+            try:
+                if new_page:
+                    new_page.close()
+            except Exception:
+                pass
+            return pdf_path, track_number
+        else:
+            log(f"[ОШИБКА] Не удалось скачать PDF (код {resp.status}).")
+    except Exception as e:
+        log(f"[ОШИБКА] Ошибка скачивания PDF: {e}")
+
+    return None, track_number
+
+
+def _fill_phone_in_section(page: Page, section_title: str, phone: str) -> bool:
+    """
+    Аккуратно заполняет телефон с учётом маски +7 в СДЭК:
+    предварительно закрывает выпадающую подсказку автозаполнения ФИО и проверяет, что номер реально вписался.
+    """
+    if not phone:
+        return False
+    digits = re.sub(r"\D", "", phone)
+    if len(digits) == 11 and digits[0] in ("7", "8"):
+        formatted = f"+7{digits[1:]}"
+        short10 = digits[1:]
+    elif len(digits) == 10:
+        formatted = f"+7{digits}"
+        short10 = digits
+    else:
+        formatted = phone
+        short10 = phone
+
+    tail4 = digits[-4:] if len(digits) >= 4 else digits
+
+    for attempt in range(2):
+        _close_autocomplete(page)
+        for pref in _section_prefix(section_title):
+            xp = f"xpath={pref}/following::*[contains(text(), 'Телефон')][1]/following::input[not(@type='hidden') and not(@disabled)][1]"
+            loc = page.locator(xp).first
+            try:
+                loc.scroll_into_view_if_needed(timeout=2000)
+                if not loc.is_visible(timeout=1500):
+                    continue
+                if attempt == 0:
+                    loc.click(timeout=2000)
+                else:
+                    loc.evaluate("el => { el.focus(); el.click(); }")
+                page.wait_for_timeout(150)
+                loc.press("ControlOrMeta+A")
+                loc.press("Backspace")
+                current = (loc.input_value() or "").strip()
+                if current.startswith("+7"):
+                    loc.type(short10, delay=30)
+                else:
+                    loc.fill(formatted)
+                page.wait_for_timeout(200)
+                after_digits = re.sub(r"\D", "", loc.input_value() or "")
+                if not tail4 or after_digits.endswith(tail4):
+                    return True
+            except Exception:
+                continue
+    return False
+
+
+def _click_in_section(page: Page, section_title: str, button_text: str, timeout: int = 2500) -> bool:
+    if not button_text:
+        return False
+    for pref in _section_prefix(section_title):
+        xp = f"xpath={pref}/following::*[contains(normalize-space(.), '{button_text}') and not(descendant::*[contains(normalize-space(.), '{button_text}')])][1]"
+        try:
+            loc = page.locator(xp).first
+            loc.scroll_into_view_if_needed(timeout=1500)
+            loc.click(timeout=timeout)
+            return True
+        except Exception:
+            continue
+    return False
+
+
+def _safe_click_text(page: Page, text: str, timeout: int = 2500, exact: bool = False) -> bool:
+    if not text:
+        return False
+    try:
+        loc = page.get_by_text(text, exact=exact).first
+        loc.scroll_into_view_if_needed(timeout=1500)
+        loc.click(timeout=timeout)
+        return True
+    except Exception:
+        return False
+
+
+def _dismiss_popups_once(page: Page, log: Callable[[str], None]) -> bool:
+    """Одна быстрая попытка закрыть всплывающее окно 'ХОРОШО'."""
+    pattern = re.compile(r"^\s*(хорошо|понятно|закрыть)\s*$", re.IGNORECASE)
+
+    for frame in page.frames:
+        try:
+            btn = frame.get_by_role("button", name=pattern).first
+            if btn.is_visible(timeout=250):
+                log("-> Нажимаю «ХОРОШО» во всплывающем окне...")
+                btn.click(force=True, timeout=2000)
+                page.wait_for_timeout(500)
+                return True
+        except Exception:
+            pass
+
+        try:
+            loc = frame.get_by_text(pattern).first
+            if loc.is_visible(timeout=250):
+                log("-> Нажимаю «ХОРОШО» во всплывающем окне...")
+                loc.click(force=True, timeout=2000)
+                page.wait_for_timeout(500)
+                return True
+        except Exception:
+            pass
+
+    try:
+        clicked_js = page.evaluate(
+            """() => {
+                const targets = Array.from(document.querySelectorAll('button, a, div, span'));
+                for (const el of targets) {
+                    const txt = (el.innerText || el.textContent || '').trim().toLowerCase();
+                    if (txt === 'хорошо' && el.offsetParent !== null) {
+                        el.click();
+                        return 'хорошо';
+                    }
+                }
+                const modalText = (document.body && document.body.innerText) || '';
+                if (modalText.toLowerCase().includes('войти по номеру телефона')) {
+                    const closeBtn = document.querySelector('[class*="close" i], [aria-label*="close" i], [aria-label*="закрыть" i]');
+                    if (closeBtn) {
+                        closeBtn.click();
+                        return 'close';
+                    }
+                }
+                return null;
+            }"""
+        )
+        if clicked_js:
+            log(f"-> Закрыл всплывающее окно ({clicked_js})...")
+            page.wait_for_timeout(500)
+            return True
+    except Exception:
+        pass
+
+    return False
+
+
+def _is_cabinet_loaded(page: Page) -> bool:
+    """Проверяет, что мы уже внутри личного кабинета СДЭК (не на странице авторизации/SSO)."""
+    url = (page.url or "").lower()
+    if any(tok in url for tok in ("openid-connect", "keycloak", "/auth", "login", "sso")):
+        return False
+    if "order-history" in url or (
+        "lk.cdek.ru" in url and url.rstrip("/") != "https://lk.cdek.ru"
+    ):
+        return True
+    try:
+        return bool(
+            page.evaluate(
+                """() => {
+                    const t = (document.body && document.body.innerText) || '';
+                    return t.includes('Список заказов') || t.includes('Новый заказ');
+                }"""
+            )
+        )
+    except Exception:
+        return False
+
+
+def _wait_for_cabinet_loaded(page: Page, log: Callable[[str], None], timeout_sec: int = 180) -> bool:
+    """Ждёт входа в личный кабинет по URL или содержимому и сразу закрывает модалку 'ХОРОШО'."""
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        if _is_cabinet_loaded(page):
+            _dismiss_popups_once(page, log)
+            return True
+
+        if _dismiss_popups_once(page, log):
+            if _is_cabinet_loaded(page):
+                return True
+
+        page.wait_for_timeout(500)
+    return False
+
+
+def _click_login_submit(page: Page) -> None:
+    """Нажимает кнопку «Войти» на форме авторизации."""
+    for pattern in (r"^\s*войти\s*$", r"войти"):
+        try:
+            btn = page.get_by_role("button", name=re.compile(pattern, re.IGNORECASE)).first
+            if btn.is_visible(timeout=800):
+                btn.click(force=True, timeout=3000)
+                return
+        except Exception:
+            pass
+    if not _safe_click_text(page, "Войти", timeout=2000, exact=False):
+        page.keyboard.press("Enter")
+
+
+def _perform_login(page: Page, login: str, password: str, log: Callable[[str], None]) -> None:
+    """
+    Переключает новую форму входа СДЭК на вкладку «Email/Логин»,
+    вводит логин/пароль и АВТОМАТИЧЕСКИ распознаёт и вводит капчу с картинки (до 6 попыток).
+    """
+    ocr = _get_captcha_ocr(log)
+    max_attempts = 6
+    last_code = ""
+
+    for attempt in range(1, max_attempts + 1):
+        if _is_cabinet_loaded(page):
+            return
+
+        try:
+            tab = page.get_by_text(re.compile(r"email\s*/\s*логин", re.IGNORECASE)).first
+            if tab.is_visible(timeout=1500):
+                if attempt == 1:
+                    log("-> Переключаю вход на вкладку «Email/Логин»...")
+                tab.click(force=True, timeout=3000)
+                page.wait_for_timeout(600)
+        except Exception:
+            pass
+
+        login_selectors = [
+            "input[name='username']",
+            "input[name='login']",
+            "input[type='email']",
+            "input[placeholder*='Email' i]",
+            "input[placeholder*='Логин' i]",
+            "input[type='text']:not([placeholder*='картинк' i]):not([name*='captcha' i])",
+        ]
+        for sel in login_selectors:
+            if _fill_locator(page.locator(sel).first, login):
+                break
+
+        _fill_locator(page.locator("input[type='password'], input[name='password']").first, password)
+        page.wait_for_timeout(250)
+
+        try:
+            rem = page.locator("input[type='checkbox']").first
+            if rem.is_visible(timeout=400) and not rem.is_checked():
+                rem.check(force=True)
+        except Exception:
+            pass
+
+        captcha_loc = page.locator(
+            "input[placeholder*='картинк' i], input[placeholder*='код с' i], input[name*='captcha' i], input[id*='captcha' i]"
+        ).first
+        has_captcha = False
+        try:
+            has_captcha = captcha_loc.is_visible(timeout=800)
+        except Exception:
+            has_captcha = False
+
+        if not has_captcha:
+            log("-> Капчи нет, нажимаю «Войти»...")
+            _click_login_submit(page)
+            page.wait_for_timeout(2500)
+            if _is_cabinet_loaded(page):
+                return
+            continue
+
+        if ocr is None:
+            try:
+                captcha_loc.click(timeout=1500)
+            except Exception:
+                pass
+            log("-> Модуль автокапчи недоступен — введи капчу вручную в браузере.")
+            return
+
+        img_bytes, img_box = _capture_captcha_png(page, captcha_loc, log)
+        if not img_bytes:
+            log(f"-> Попытка {attempt}: область капчи не найдена, жду...")
+            page.wait_for_timeout(1000)
+            continue
+
+        try:
+            with _OCR_LOCK:
+                raw_code = str(ocr.classification(img_bytes) or "").strip()
+            code = re.sub(r"[^a-zA-Z0-9]", "", raw_code)
+        except Exception as e:
+            log(f"-> Ошибка чтения капчи (попытка {attempt}): {e}")
+            code = ""
+
+        if len(code) < 3 or code == last_code:
+            log(f"-> Попытка {attempt}: обновляю капчу («{raw_code}»)...")
+            _click_captcha_refresh(page, img_box)
+            page.wait_for_timeout(1200)
+            continue
+
+        last_code = code
+        log(f"-> Автокапча (попытка {attempt}/{max_attempts}): распознано «{code}», вхожу...")
+        _fill_locator(captcha_loc, code)
+        page.wait_for_timeout(250)
+        _click_login_submit(page)
+
+        for _ in range(8):
+            page.wait_for_timeout(500)
+            if _is_cabinet_loaded(page):
+                log("-> Капча пройдена автоматически!")
+                return
+
+        log(f"-> Попытка {attempt} не подошла, пробую следующую капчу...")
+        page.wait_for_timeout(800)
+
+    log("-> Автокапча исчерпала попытки — введи код с картинки вручную в браузере.")
+
+
+def _extract_region_stems(city_value: str) -> list[str]:
+    """Из 'Радужный, Владимирская область' вытаскивает основу региона ['владимир'] для точного выбора из списка."""
+    parts = [p.strip() for p in (city_value or "").split(",") if p.strip()]
+    if len(parts) < 2:
+        return []
+    stop = {
+        "россия", "рф", "область", "обл", "край", "республика", "респ",
+        "городской", "округ", "г", "о", "го", "район", "р-н", "рн",
+        "административный", "автономный", "город", "поселок", "посёлок",
+        "рабочий", "рп", "дачный", "микрорайон", "мкр",
+    }
+    raw_region = " ".join(parts[1:]).lower().replace("ё", "е")
+    tokens = re.findall(r"[a-zа-я0-9]+", raw_region)
+    stems = []
+    for tok in tokens:
+        if tok in stop or len(tok) < 3:
+            continue
+        stem = re.sub(r"(ская|ский|ское|ской|ского|скому|ая|ый|ий|ое|ой|ие)$", "", tok)
+        if len(stem) < 4:
+            stem = tok[:5] if len(tok) > 5 else tok
+        if stem not in stems:
+            stems.append(stem)
+    return stems
+
+
+def _fill_city_field(
+    page: Page,
+    field_label: str,
+    city_value: str,
+    use_moscow_quicklink: bool = False,
+    log: Callable[[str], None] | None = None,
+) -> bool:
+    """
+    Заполняет поле города отправителя или получателя и выбирает из выпадающего списка
+    строго отдельную строку (а не общий контейнер списка), с учётом области/региона
+    и проверкой, что значение действительно подставилось в поле.
+    """
+    if not city_value:
+        return False
+
+    if use_moscow_quicklink and "москва" in city_value.lower():
+        try:
+            quick = page.locator(
+                f"xpath=//*[contains(text(), '{field_label}')]/following::*[normalize-space(text())='Москва'][1]"
+            ).first
+            if quick.is_visible(timeout=2000):
+                quick.click()
+                page.wait_for_timeout(700)
+                inp = page.locator(
+                    f"xpath=//*[contains(text(), '{field_label}')]/following::input[not(@type='hidden') and not(@disabled)][1]"
+                ).first
+                if "москва" in (inp.input_value() or "").lower():
+                    return True
+        except Exception:
+            pass
+
+    inp = page.locator(
+        f"xpath=//*[contains(text(), '{field_label}')]/following::input[not(@type='hidden') and not(@disabled)][1]"
+    ).first
+
+    parts = [p.strip() for p in city_value.split(",") if p.strip()]
+    city_short = parts[0] if parts else city_value.strip()
+    city_norm = re.sub(r"\s+", " ", city_short.lower().replace("ё", "е")).strip()
+    region_stems = _extract_region_stems(city_value)
+    region_raw = parts[1] if len(parts) > 1 else ""
+
+    def _is_selected(chosen_text: str = "") -> str | None:
+        try:
+            cur_val = (inp.input_value() or "").strip()
+        except Exception:
+            return None
+        cv = re.sub(r"\s+", " ", cur_val.lower().replace("ё", "е")).strip()
+        ct = re.sub(r"\s+", " ", (chosen_text or "").lower().replace("ё", "е")).strip()
+        if not cv:
+            return None
+        if "," in cv and city_norm in cv:
+            return cur_val
+        if ct and cv == ct and len(cv) > len(city_norm):
+            return cur_val
+        return None
+
+    def _scan_option(require_region: bool) -> dict:
+        try:
+            box = inp.bounding_box()
+            if not box:
+                return {"found": False, "count": 0, "region_matched": False, "text": "", "cx": 0, "cy": 0}
+            return page.evaluate(
+                """({ix, iy, iw, ih, cityNorm, regionStems, requireRegion}) => {
+                    const norm = (s) => (s || '').toLowerCase().replace(/ё/g, 'е').replace(/\\s+/g, ' ').trim();
+                    const isVis = (el) => {
+                        const s = window.getComputedStyle(el);
+                        if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity) === 0) return false;
+                        const r = el.getBoundingClientRect();
+                        return r.width >= 60 && r.height >= 16 && r.height <= 85;
+                    };
+
+                    const bannedTags = new Set(['UL', 'OL', 'NAV', 'FORM', 'TABLE', 'TBODY', 'SECTION', 'INPUT', 'TEXTAREA']);
+                    const els = Array.from(document.querySelectorAll(
+                        'li, [role="option"], [class*="option" i], [class*="item" i], [class*="dropdown" i] div, [class*="list" i] div, [class*="menu" i] div, div, span'
+                    ));
+
+                    const candidates = [];
+                    for (const el of els) {
+                        if (bannedTags.has(el.tagName) || !isVis(el)) continue;
+                        if (el.children.length > 4) continue;
+                        const r = el.getBoundingClientRect();
+                        if (r.top < iy + ih - 10 || r.top > iy + ih + 460) continue;
+                        if (Math.abs(r.left - ix) > 220) continue;
+
+                        const raw = (el.innerText || el.textContent || '').trim();
+                        if (!raw || raw.length > 160) continue;
+
+                        const lines = raw.split(/\\r?\\n/).map(l => l.trim()).filter(Boolean);
+                        if (lines.length > 1) continue;
+
+                        const txt = norm(raw);
+                        if (!txt.includes(cityNorm)) continue;
+
+                        const hasBetterDescendant = Array.from(el.querySelectorAll('*')).some(c => {
+                            if (!isVis(c)) return false;
+                            const ct = norm(c.innerText || c.textContent || '');
+                            return ct === txt || (ct.includes(cityNorm) && ct.includes(','));
+                        });
+                        if (hasBetterDescendant) continue;
+
+                        const hasComma = txt.includes(',');
+                        const firstPart = txt.split(',')[0].trim();
+                        const exactCity = firstPart === cityNorm;
+
+                        let regHits = 0;
+                        for (const st of regionStems) {
+                            if (txt.includes(st)) regHits++;
+                        }
+
+                        let score = 0;
+                        if (exactCity) score += 50;
+                        else if (txt.startsWith(cityNorm)) score += 30;
+                        if (hasComma) score += 25;
+                        if (el.tagName === 'LI' || el.getAttribute('role') === 'option') score += 10;
+                        if (regHits > 0) score += 100 * regHits;
+
+                        let depth = 0;
+                        let p = el;
+                        while (p) { depth++; p = p.parentElement; }
+
+                        candidates.push({el, raw, score, regHits, top: r.top, depth});
+                    }
+
+                    if (candidates.length === 0) {
+                        return {found: false, count: 0, region_matched: false, text: '', cx: 0, cy: 0};
+                    }
+
+                    const byText = new Map();
+                    for (const c of candidates) {
+                        const prev = byText.get(c.raw);
+                        if (!prev || c.score > prev.score || (c.score === prev.score && c.depth > prev.depth)) {
+                            byText.set(c.raw, c);
+                        }
+                    }
+                    const uniq = Array.from(byText.values());
+                    uniq.sort((a, b) => (b.score - a.score) || (a.top - b.top));
+                    const best = uniq[0];
+
+                    if (requireRegion && regionStems.length > 0 && best.regHits === 0) {
+                        return {found: false, count: uniq.length, region_matched: false, text: best.raw, cx: 0, cy: 0};
+                    }
+
+                    best.el.scrollIntoView({block: 'center'});
+                    const r2 = best.el.getBoundingClientRect();
+                    return {
+                        found: true,
+                        count: uniq.length,
+                        region_matched: best.regHits > 0,
+                        text: best.raw,
+                        cx: r2.left + r2.width / 2,
+                        cy: r2.top + r2.height / 2,
+                    };
+                }""",
+                {
+                    "ix": box["x"],
+                    "iy": box["y"],
+                    "iw": box["width"],
+                    "ih": box["height"],
+                    "cityNorm": city_norm,
+                    "regionStems": region_stems,
+                    "requireRegion": require_region,
+                },
+            ) or {"found": False, "count": 0, "region_matched": False, "text": "", "cx": 0, "cy": 0}
+        except Exception:
+            return {"found": False, "count": 0, "region_matched": False, "text": "", "cx": 0, "cy": 0}
+
+    def _pick_and_verify(require_region: bool) -> bool:
+        res = _scan_option(require_region=require_region)
+        if not res.get("found"):
+            return False
+        cx, cy = res.get("cx", 0), res.get("cy", 0)
+        chosen_text = res.get("text", "")
+        if cx > 0 and cy > 0:
+            page.mouse.click(cx, cy)
+            page.wait_for_timeout(700)
+            selected = _is_selected(chosen_text)
+            if selected:
+                if log:
+                    log(f"-> Выбран город: {selected}")
+                return True
+
+            page.mouse.move(cx, cy)
+            page.mouse.down()
+            page.wait_for_timeout(80)
+            page.mouse.up()
+            page.wait_for_timeout(700)
+            selected = _is_selected(chosen_text)
+            if selected:
+                if log:
+                    log(f"-> Выбран город: {selected}")
+                return True
+        return False
+
+    if not _fill_locator(inp, city_short):
+        return False
+    page.wait_for_timeout(1500)
+
+    if region_stems:
+        if _pick_and_verify(require_region=True):
+            return True
+
+        if region_raw:
+            combo = f"{city_short}, {region_raw}"
+            if _fill_locator(inp, combo):
+                page.wait_for_timeout(1500)
+                if _pick_and_verify(require_region=True):
+                    return True
+                if _pick_and_verify(require_region=False):
+                    return True
+
+            _fill_locator(inp, city_short)
+            page.wait_for_timeout(1400)
+
+    if _pick_and_verify(require_region=False):
+        return True
+
+    try:
+        inp.click()
+        page.wait_for_timeout(250)
+    except Exception:
+        pass
+    page.keyboard.press("ArrowDown")
+    page.keyboard.press("Enter")
+    page.wait_for_timeout(700)
+    selected = _is_selected()
+    if log and selected:
+        log(f"-> Выбран город: {selected}")
+    return True
+
+
+def run_cdek_order(order: dict, log: Callable[[str], None]) -> None:
+    """Создаёт новый заказ в lk.cdek.ru, заполняет все поля и печатает 3 копии накладной через SumatraPDF."""
+    login = order.get("login", "").strip()
+    password = order.get("password", "").strip()
+
+    slot_id, profile_path = _acquire_profile_slot()
+
+    def wlog(msg: str) -> None:
+        log(f"[Окно {slot_id}] {msg}" if slot_id > 1 else msg)
+
+    try:
+        pickup_date, time_from, time_to = _resolve_pickup_slot(
+            order.get("pickup_date", ""),
+            order.get("time_from", "12:00"),
+            order.get("time_to", "15:00"),
+            wlog,
+        )
+
+        offset = ((slot_id - 1) % 5) * 45
+
+        with sync_playwright() as p:
+            wlog(f"1. Запускаю браузер (окно #{slot_id}, сохранение сессии включено, геолокация отключена)...")
+            launch_args = [
+                "--disable-blink-features=AutomationControlled",
+                "--disable-infobars",
+                "--no-sandbox",
+                "--deny-permission-prompts",
+                f"--window-position={40 + offset},{30 + offset}",
+            ]
+            ctx_kwargs = dict(
+                user_data_dir=profile_path,
+                headless=False,
+                slow_mo=80,
+                args=launch_args,
+                viewport={"width": 1366, "height": 860},
+                accept_downloads=True,
+                permissions=[],
+                user_agent=(
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/124.0.0.0 Safari/537.36"
+                ),
+            )
+            try:
+                context = p.chromium.launch_persistent_context(channel="chrome", **ctx_kwargs)
+            except Exception:
+                context = p.chromium.launch_persistent_context(**ctx_kwargs)
+
+            context.add_init_script(
+                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
+            )
+            if slot_id > 1:
+                _seed_shared_cookies(context)
+            page = context.pages[0] if context.pages else context.new_page()
+
+            try:
+                # --- ШАГ 1: ВХОД (автопропуск по сессии или автокапча) ---
+                wlog("2. Открываю lk.cdek.ru...")
+                page.goto(CDEK_URL, wait_until="domcontentloaded", timeout=60000)
+                page.wait_for_timeout(2000)
+
+                if _is_cabinet_loaded(page):
+                    wlog("-> Сессия активна — вход выполнен автоматически без капчи!")
+                    _dismiss_popups_once(page, wlog)
+                    _save_shared_cookies(context)
+                else:
+                    _perform_login(page, login, password, wlog)
+                    if not _wait_for_cabinet_loaded(page, wlog, timeout_sec=180):
+                        raise RuntimeError("Не удалось дождаться входа в личный кабинет СДЭК.")
+                    _save_shared_cookies(context)
+
+                # ЗАМОК 1: Запоминаем ВСЕ старые треки (из history.json + видимые в СДЭК ДО создания заказа)
+                known_tracks = _load_known_tracks()
+                if "order-history" in (page.url or "").lower():
+                    try:
+                        page.wait_for_selector("tbody tr", timeout=2500)
+                    except Exception:
+                        pass
+                    known_tracks |= _read_visible_order_tracks(page)
+
+                # --- ШАГ 2: КЛИК «Новый заказ» + автовозврат на старый дизайн ---
+                wlog("3. Открываю «Новый заказ»...")
+                opened_new_order = False
+                for _ in range(5):
+                    _dismiss_popups_once(page, wlog)
+                    if _ensure_old_design(page, wlog):
+                        page.wait_for_timeout(1500)
+
+                    try:
+                        if page.get_by_text("О заказе", exact=False).first.is_visible(timeout=500):
+                            opened_new_order = True
+                            break
+                    except Exception:
+                        pass
+
+                    clicked = False
+                    for selector in (
+                        "a:has-text('Новый заказ')",
+                        "button:has-text('НОВЫЙ ЗАКАЗ')",
+                        "text=Новый заказ",
+                        "text=НОВЫЙ ЗАКАЗ",
+                    ):
                         try:
-                            page.close(cur)
+                            loc = page.locator(selector).first
+                            if loc.is_visible(timeout=1500):
+                                loc.click(force=True, timeout=3000)
+                                clicked = True
+                                break
+                        except Exception:
+                            continue
+
+                    if clicked:
+                        page.wait_for_timeout(1500)
+                        _ensure_old_design(page, wlog)
+                        try:
+                            page.wait_for_selector("text=О заказе", timeout=6000)
+                            opened_new_order = True
+                            break
                         except Exception:
                             pass
+                    page.wait_for_timeout(800)
 
-            items_controls = [
-                ft.Container(
-                    bgcolor="#3b0d14",
-                    border=ft.border.all(1.5, "#ef4444"),
-                    border_radius=8,
-                    padding=10,
-                    content=ft.Text(txt, size=13, color="#fecaca", weight=ft.FontWeight.W_600),
-                )
-                for txt in failed_orders_state["items"]
-            ]
+                if not opened_new_order:
+                    _ensure_old_design(page, wlog)
+                    page.wait_for_selector("text=О заказе", timeout=25000)
 
-            dlg = ft.AlertDialog(
-                modal=True,
-                title=ft.Row(
-                    [
-                        ft.Icon(ft.icons.ERROR_OUTLINE, color="#ef4444", size=28),
-                        ft.Text(
-                            "НАКЛАДНАЯ НЕ ПРОВЕЛАСЬ И НЕ РАСПЕЧАТАЛАСЬ!",
-                            color="#ef4444",
-                            size=16,
-                            weight=ft.FontWeight.BOLD,
-                        ),
-                    ],
-                    spacing=8,
-                ),
-                content=ft.Container(
-                    width=560,
-                    content=ft.Column(
-                        [
-                            ft.Text(
-                                "Печать заблокирована, чтобы не напечатать чужую или повторную накладную. Проверь клиента и оформи заново:",
-                                size=13,
-                                weight=ft.FontWeight.BOLD,
-                            ),
-                            *items_controls,
-                        ],
-                        tight=True,
-                        spacing=8,
-                        scroll=ft.ScrollMode.AUTO,
-                    ),
-                ),
-                actions=[
-                    ft.ElevatedButton(
-                        "Понятно, закрыть",
-                        icon=ft.icons.CHECK,
-                        bgcolor="#dc2626",
-                        color="#ffffff",
-                        on_click=close_err_dlg,
-                    ),
-                ],
-                actions_alignment=ft.MainAxisAlignment.END,
-            )
-            failed_orders_state["dlg"] = dlg
-            try:
-                page.open(dlg)
-            except Exception:
-                pass
+                page.wait_for_timeout(1500)
 
-    def confirm_clear_history(_=None):
-        def close_dlg(_=None):
-            page.close(dlg)
+                # --- ШАГ 3: БЛОК «О ЗАКАЗЕ» ---
+                wlog("4. Заполняю блок «О заказе» (Отправитель: Москва -> Город получателя)...")
+                _click_in_section(page, "О заказе", order.get("role", "ОТПРАВИТЕЛЕМ"))
+                _click_in_section(page, "О заказе", order.get("payer", "ПО ДОГОВОРУ"))
+                page.wait_for_timeout(400)
 
-        def do_clear(_=None):
-            try:
-                with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-                    json.dump([], f, ensure_ascii=False, indent=2)
-            except Exception:
-                pass
-            page.close(dlg)
-            refresh_tracks()
-            refresh_history()
-            add_log("Треки и история очищены.")
-            page.open(
-                ft.SnackBar(
-                    content=ft.Text("Треки и история очищены", color="#ffffff", weight=ft.FontWeight.BOLD),
-                    bgcolor="#dc2626",
-                    duration=2000,
-                )
-            )
+                _fill_city_field(page, "Город отправителя", "Москва", use_moscow_quicklink=True, log=wlog)
+                if order.get("city_to"):
+                    _fill_city_field(page, "Город получателя", order["city_to"], use_moscow_quicklink=False, log=wlog)
 
-        dlg = ft.AlertDialog(
-            modal=True,
-            title=ft.Text("Очистить треки и историю?", weight=ft.FontWeight.BOLD),
-            content=ft.Text("Все записи во вкладках «Треки» и «История» будут удалены. Продолжить?"),
-            actions=[
-                ft.TextButton("Отмена", on_click=close_dlg),
-                ft.ElevatedButton(
-                    "Очистить",
-                    icon=ft.icons.DELETE_FOREVER,
-                    bgcolor="#dc2626",
-                    color="#ffffff",
-                    on_click=do_clear,
-                ),
-            ],
-            actions_alignment=ft.MainAxisAlignment.END,
-        )
-        page.open(dlg)
+                # --- ШАГ 4: БЛОК «ОТПРАВИТЕЛЬ» ---
+                wlog("5. Заполняю контактное лицо отправителя (Крылова)...")
+                _fill_after_label(page, "ФИО", order.get("sender_fio", "Крылова Людмила Борисовна"), section_title="Отправитель")
+                _close_autocomplete(page)
+                _fill_phone_in_section(page, "Отправитель", order.get("sender_phone", "+7 916 195 36 94"))
 
-    def styled_tf(
-        label: str,
-        value: str = "",
-        accent_key: str = "order",
-        expand=None,
-        width=None,
-        password: bool = False,
-        can_reveal_password: bool = False,
-        multiline: bool = False,
-        min_lines: int = 1,
-        max_lines: int = 1,
-        hint_text: str | None = None,
-        prefix_icon=None,
-        suffix=None,
-        highlight: bool = False,
-    ) -> ft.TextField:
-        t = th()
-        accent = t["accents"][accent_key]
-        ctrl = ft.TextField(
-            label=label,
-            value=value,
-            hint_text=hint_text,
-            prefix_icon=prefix_icon,
-            suffix=suffix,
-            password=password,
-            can_reveal_password=can_reveal_password,
-            multiline=multiline,
-            min_lines=min_lines,
-            max_lines=max_lines,
-            content_padding=ft.padding.symmetric(horizontal=12, vertical=13),
-            expand=expand,
-            width=width,
-            filled=True,
-            fill_color=t.get("recip_input_bg", t["input_bg"]) if highlight else t["input_bg"],
-            border_color=accent if highlight else t["input_border"],
-            border_width=2 if highlight else 1,
-            focused_border_color=accent,
-            focused_border_width=2.5 if highlight else 2,
-            border_radius=8,
-            label_style=ft.TextStyle(
-                color=accent,
-                weight=ft.FontWeight.BOLD if highlight else _w_label(t),
-                size=14 if highlight else 13,
-            ),
-            text_style=ft.TextStyle(
-                color=t["text_primary"],
-                weight=ft.FontWeight.BOLD if highlight else _w_input(t),
-                size=15,
-            ),
-            hint_style=ft.TextStyle(color=t["text_secondary"], weight=_w_sub(t), size=13),
-        )
-        themed_inputs.append((ctrl, accent_key, highlight))
-        return ctrl
+                # --- ШАГ 5: БЛОК «ПОЛУЧАТЕЛЬ» ---
+                wlog("6. Заполняю блок «Получатель»...")
+                rec_type = order.get("recipient_type", "ФИЗ. ЛИЦО")
+                _click_in_section(page, "Получатель", rec_type)
+                page.wait_for_timeout(500)
 
-    def styled_dd(
-        label: str,
-        value: str,
-        options: list[str],
-        accent_key: str = "order",
-        expand=None,
-        width=None,
-        highlight: bool = False,
-    ) -> ft.Dropdown:
-        t = th()
-        accent = t["accents"][accent_key]
-        ctrl = ft.Dropdown(
-            label=label,
-            value=value,
-            options=[ft.dropdown.Option(x) for x in options],
-            content_padding=ft.padding.symmetric(horizontal=12, vertical=12),
-            expand=expand,
-            width=width,
-            filled=True,
-            fill_color=t.get("recip_input_bg", t["input_bg"]) if highlight else t["input_bg"],
-            border_color=accent if highlight else t["input_border"],
-            border_width=2 if highlight else 1,
-            focused_border_color=accent,
-            focused_border_width=2.5 if highlight else 2,
-            border_radius=8,
-            label_style=ft.TextStyle(
-                color=accent,
-                weight=ft.FontWeight.BOLD if highlight else _w_label(t),
-                size=14 if highlight else 13,
-            ),
-            text_style=ft.TextStyle(
-                color=t["text_primary"],
-                weight=ft.FontWeight.BOLD if highlight else _w_input(t),
-                size=15,
-            ),
-        )
-        themed_inputs.append((ctrl, accent_key, highlight))
-        return ctrl
+                rec_company = (order.get("recipient_company") or "").strip()
+                rec_fio = (order.get("recipient_fio") or "").strip()
 
-    def styled_cb(label: str, value: bool, accent_key: str, size: int = 13) -> ft.Checkbox:
-        t = th()
-        cb = ft.Checkbox(
-            label=label,
-            value=value,
-            active_color=t["accents"][accent_key],
-            label_style=ft.TextStyle(color=t["text_checkbox"], weight=_w_sub(t), size=size),
-        )
-        themed_checkboxes.append((cb, accent_key))
-        return cb
-
-    # --- 1. О ЗАКАЗЕ И ДОСТУП ---
-    tf_login = styled_tf("Логин СДЭК", "Msk001", accent_key="order", expand=1)
-    tf_password = styled_tf(
-        "Пароль СДЭК",
-        "#Ljcneg2026",
-        accent_key="order",
-        password=True,
-        can_reveal_password=True,
-        expand=1,
-    )
-    dd_role = styled_dd(
-        "Кем я являюсь",
-        "ОТПРАВИТЕЛЕМ",
-        ["ОТПРАВИТЕЛЕМ", "ПОЛУЧАТЕЛЕМ", "ТРЕТЬЕЙ СТОРОНОЙ"],
-        accent_key="order",
-        expand=1,
-    )
-    dd_payer = styled_dd(
-        "Оплата",
-        "ПО ДОГОВОРУ",
-        ["ПО ДОГОВОРУ", "ОТПРАВИТЕЛЕМ", "ПОЛУЧАТЕЛЕМ"],
-        accent_key="order",
-        expand=1,
-    )
-    tf_cost_center = styled_tf("Центр затрат", "Москва", accent_key="order", expand=1)
-    tf_city_from = styled_tf("Город отправителя", "Москва, Москва, Россия", accent_key="order", expand=1)
-    tf_city_to = styled_tf(
-        "Город получателя",
-        "",
-        hint_text="Укажи город получателя...",
-        prefix_icon=ft.icons.LOCATION_ON,
-        accent_key="recip",
-        expand=1,
-        highlight=True,
-    )
-
-    # --- 2. ОТПРАВИТЕЛЬ ---
-    tf_sender_company = styled_tf("Компания (ИНН 5408154542)", '"ЭЛЕКТРОКОННЕКТ"', accent_key="sender", expand=1)
-    tf_sender_fio = styled_tf("ФИО отправителя", "Крылова Людмила Борисовна", accent_key="sender", expand=1)
-    tf_sender_phone = styled_tf("Телефон отправителя", "+7 916 195 36 94", accent_key="sender", expand=1)
-
-    # --- 3. ПОЛУЧАТЕЛЬ ---
-    dd_rec_type = styled_dd(
-        "Тип получателя",
-        "ФИЗ. ЛИЦО",
-        ["ФИЗ. ЛИЦО", "ЮР. ЛИЦО"],
-        accent_key="recip",
-        expand=1,
-        highlight=True,
-    )
-    tf_rec_company = styled_tf(
-        "Фирма / Компания",
-        "",
-        hint_text='Например: ООО "Замоскворечье"',
-        accent_key="recip",
-        expand=2,
-        highlight=True,
-    )
-    tf_rec_fio = styled_tf(
-        "ФИО получателя",
-        "",
-        hint_text="Если фамилии нет — подставится фирма",
-        accent_key="recip",
-        expand=2,
-        highlight=True,
-    )
-    tf_rec_phone = styled_tf("Телефон получателя", "", accent_key="recip", expand=1, highlight=True)
-    tf_rec_email = styled_tf("Электронная почта", "", accent_key="recip", expand=1, highlight=True)
-
-    # --- 4. ТОВАРЫ, ТАРИФ И ДОП. УСЛУГИ ---
-    tf_weight = styled_tf("Вес, кг", "0.5", accent_key="goods", expand=1)
-    tf_length = styled_tf("Длина, см", "10", accent_key="goods", expand=1)
-    tf_width = styled_tf("Ширина, см", "5", accent_key="goods", expand=1)
-    tf_height = styled_tf("Высота, см", "2", accent_key="goods", expand=1)
-    tf_desc = styled_tf("Описание груза", "ПЛАТЫ", accent_key="goods", expand=2)
-
-    dd_pickup_from = styled_dd(
-        "Откуда",
-        "КУРЬЕР ЗАБЕРЁТ ПО АДРЕСУ",
-        ["КУРЬЕР ЗАБЕРЁТ ПО АДРЕСУ"],
-        accent_key="goods",
-        expand=1,
-    )
-    dd_delivery_to = styled_dd(
-        "Куда доставить",
-        "В ПВЗ",
-        ["В ПВЗ"],
-        accent_key="goods",
-        expand=1,
-    )
-    dd_tariff = styled_dd("Тариф", "Экспресс дверь-склад", TARIFF_OPTIONS, accent_key="goods", expand=2)
-    cb_insurance = styled_cb("Дополнительный сбор за объявленную стоимость", True, "goods")
-    tf_declared = styled_tf("Объявленная стоимость, ₽", "3000", accent_key="goods", width=215)
-
-    # --- 5. ИНФОРМАЦИЯ ОБ ОТПРАВЛЕНИИ ---
-    tf_pickup_address = styled_tf("Адрес забора курьером", "Сущёвская, 21, офис 426", accent_key="ship", expand=2)
-    tf_courier_comment = styled_tf("Комментарий для курьера", "", accent_key="ship", expand=1)
-    tf_pickup_date = styled_tf("Дата забора", today.strftime("%d.%m.%Y"), accent_key="ship", width=160)
-    tf_time_from = styled_tf("Забор с", "12:00", accent_key="ship", width=110)
-    tf_time_to = styled_tf("Забор до", "15:00", accent_key="ship", width=110)
-
-    cb_attorney = styled_cb("Курьеру необходима доверенность", False, "ship")
-    cb_id_doc = styled_cb("Курьеру необходим документ удостоверяющий личность", False, "ship")
-
-    tf_pvz_code = styled_tf("Код ПВЗ", "", accent_key="ship", width=135)
-    tf_pvz_address = styled_tf("Адрес ПВЗ (или адрес доставки)", "", accent_key="ship", expand=True)
-
-    def clear_pvz_filter(_=None):
-        tf_pvz_search.value = ""
-        render_pvz_list()
-
-    tf_pvz_search = styled_tf(
-        label="Фильтр списка ПВЗ",
-        hint_text="Введи улицу, номер дома или код ПВЗ...",
-        prefix_icon=ft.icons.SEARCH,
-        suffix=ft.IconButton(
-            icon=ft.icons.CLOSE,
-            icon_size=16,
-            icon_color="#94a3b8",
-            tooltip="Показать все пункты города",
-            on_click=clear_pvz_filter,
-        ),
-        accent_key="ship",
-        expand=True,
-    )
-    dd_pvz_type_filter = styled_dd("Тип пункта", "Все", ["Все", "Пункт выдачи", "Постамат"], accent_key="ship", width=170)
-    pvz_status_text = ft.Text(
-        "При выборе клиента или вводе города ПВЗ и постаматы подгружаются автоматически.",
-        size=12,
-        color=th()["text_secondary"],
-        weight=_w_sub(th()),
-    )
-    themed_secondary_texts.append(pvz_status_text)
-    pvz_list_view = ft.ListView(height=175, spacing=4)
-
-    # --- 6. КОММЕНТАРИЙ К ЗАКАЗУ ---
-    tf_order_comment = styled_tf(
-        "Комментарий к заказу",
-        "УПД",
-        accent_key="comment",
-        multiline=True,
-        min_lines=2,
-        max_lines=3,
-    )
-
-    cb_auto_save = styled_cb(
-        "Если получателя нет в базе — автоматически сохранять его в справочник при создании заказа",
-        True,
-        "recip",
-        size=12,
-    )
-
-    log_view = ft.ListView(height=72, spacing=2, auto_scroll=True)
-
-    def add_log(msg: str, is_error: bool = False):
-        with ui_lock:
-            t = th()
-            err_flag = is_error or ("[ОШИБКА" in msg) or msg.startswith("❌")
-            log_view.controls.append(
-                ft.Text(
-                    msg,
-                    size=12,
-                    color="#ef4444" if err_flag else t["text_primary"],
-                    weight=ft.FontWeight.BOLD if err_flag else _w_sub(t),
-                    data="err" if err_flag else "ok",
-                )
-            )
-            if len(log_view.controls) > 150:
-                log_view.controls.pop(0)
-            page.update()
-
-    def set_date(d: datetime.date):
-        tf_pickup_date.value = d.strftime("%d.%m.%Y")
-        page.update()
-
-    def set_interval(t1: str, t2: str):
-        tf_time_from.value = t1
-        tf_time_to.value = t2
-        page.update()
-
-    # --- ЛОГИКА ЗАГРУЗКИ, АВТОПОДБОРА (ПВЗ + ПОСТАМАТ) И УМНОГО ПОИСКА ---
-    STOP_WORDS = {
-        "ул", "улица", "д", "дом", "пр", "проспект", "пр-т", "т", "прт",
-        "б", "р", "бр", "бульвар", "ш", "шоссе", "пер", "переулок", "пл", "площадь",
-        "наб", "набережная", "проезд", "прд", "мкр", "мкрн", "микрорайон",
-        "корп", "корпус", "к", "пом", "помещение", "оф", "офис", "стр", "строение",
-        "с", "лит", "литера", "под", "подъезд", "кв", "этаж", "тц", "бц", "вл",
-    }
-
-    def _norm_search_text(text: str) -> str:
-        return re.sub(r"[^a-zа-я0-9]+", " ", (text or "").lower().replace("ё", "е")).strip()
-
-    def _stem_token(tok: str) -> str:
-        """Срезает русские окончания (Комсомольская <-> Комсомольский), не трогая числа и коды."""
-        if len(tok) < 5 or re.search(r"\d", tok) or not re.fullmatch(r"[а-я]+", tok):
-            return tok
-        stem = re.sub(
-            r"(ского|скому|скими|ских|ская|ский|ское|ской|скую|ские|"
-            r"ого|ему|ому|ыми|ими|ая|яя|ый|ий|ой|ое|ее|ую|юю|ые|ие|ых|их|ам|ям|ах|ях|ов|ев)$",
-            "",
-            tok,
-        )
-        return stem if len(stem) >= 4 else tok
-
-    def _extract_tokens(text: str) -> list[str]:
-        raw_tokens = _norm_search_text(text).split()
-        out = []
-        for tok in raw_tokens:
-            if tok in STOP_WORDS:
-                continue
-            if len(tok) == 1 and not tok.isdigit():
-                continue
-            out.append(tok)
-        return out
-
-    def _token_matches_words(tok: str, hay_words: list[str], hay_full: str) -> bool:
-        if tok.isdigit():
-            for w in hay_words:
-                if w == tok:
-                    return True
-                if w.startswith(tok) and len(w) > len(tok) and not w[len(tok)].isdigit():
-                    return True
-                if len(tok) >= 3 and re.fullmatch(r"[a-z]+" + tok, w):
-                    return True
-            return False
-
-        if re.fullmatch(r"[a-z]+\d+", tok):
-            for w in hay_words:
-                if w == tok or w.startswith(tok):
-                    return True
-            return False
-
-        stem = _stem_token(tok)
-        for w in hay_words:
-            if tok in w or w.startswith(stem):
-                return True
-        return stem in hay_full
-
-    def _find_best_pvz(items: list[dict], target_code: str, target_addr: str) -> dict | None:
-        if not items:
-            return None
-
-        code_low = (target_code or "").strip().lower()
-        if code_low:
-            for it in items:
-                if (it.get("code") or "").strip().lower() == code_low:
-                    return it
-
-        tokens = _extract_tokens(target_addr)
-        if not tokens:
-            return None
-
-        word_tokens = [t for t in tokens if not t.isdigit()]
-        num_tokens = [t for t in tokens if t.isdigit()]
-        want_postamat = "постамат" in (target_addr or "").lower()
-
-        best_item = None
-        best_score = -1
-
-        for it in items:
-            hay = _norm_search_text(f"{it.get('code', '')} {it.get('address', '')}")
-            hay_words = hay.split()
-
-            word_hits = sum(1 for t in word_tokens if _token_matches_words(t, hay_words, hay))
-            num_hits = sum(1 for t in num_tokens if _token_matches_words(t, hay_words, hay))
-
-            if word_tokens and word_hits == 0:
-                continue
-
-            total_hits = word_hits + num_hits
-            min_needed = len(tokens) if len(tokens) <= 2 else max(2, len(tokens) - 1)
-            if total_hits < min_needed:
-                continue
-
-            score = word_hits * 100 + num_hits * 40
-            if total_hits == len(tokens):
-                score += 50
-
-            is_postamat = it.get("type") == "Постамат"
-            if want_postamat and is_postamat:
-                score += 10
-            elif not want_postamat and not is_postamat:
-                score += 5
-
-            if score > best_score:
-                best_score = score
-                best_item = it
-
-        return best_item
-
-    def select_pvz(item: dict):
-        tf_pvz_code.value = item.get("code", "")
-        tf_pvz_address.value = item.get("address", "")
-        dd_delivery_to.value = "В ПВЗ"
-        add_log(f"Выбран {item.get('type', 'ПВЗ')}: {item.get('code')} — {item.get('address')}")
-        render_pvz_list()
-
-    def render_pvz_list(_=None):
-        with ui_lock:
-            t = th()
-            raw_query = (tf_pvz_search.value or "").strip().lower()
-            tokens = _extract_tokens(raw_query)
-            t_filter = dd_pvz_type_filter.value or "Все"
-            selected_code = (tf_pvz_code.value or "").strip().lower()
-            pvz_list_view.controls.clear()
-
-            exact_code_matches = [
-                it
-                for it in loaded_pvz
-                if raw_query
-                and (t_filter == "Все" or it.get("type") == t_filter)
-                and (it.get("code") or "").strip().lower() == raw_query
-            ]
-
-            matched_items: list[dict] = []
-            if exact_code_matches:
-                matched_items = exact_code_matches
-            else:
-                for item in loaded_pvz:
-                    if t_filter != "Все" and item.get("type") != t_filter:
-                        continue
-                    if tokens:
-                        haystack = _norm_search_text(f"{item.get('code', '')} {item.get('address', '')} {item.get('city', '')}")
-                        hay_words = haystack.split()
-                        if not all(_token_matches_words(tok, hay_words, haystack) for tok in tokens):
-                            continue
-                    matched_items.append(item)
-
-            if selected_code and len(matched_items) > 1:
-                matched_items.sort(key=lambda it: 0 if (it.get("code") or "").strip().lower() == selected_code else 1)
-
-            matched_count = len(matched_items)
-            max_render = 60
-
-            for item in matched_items[:max_render]:
-                is_postamat = item.get("type") == "Постамат"
-                badge_color = t["accents"]["order"] if is_postamat else t["accents"]["ship"]
-                is_selected = bool(selected_code and (item.get("code") or "").strip().lower() == selected_code)
-
-                pvz_list_view.controls.append(
-                    ft.Container(
-                        bgcolor=t["item_selected_bg"] if is_selected else t["item_bg"],
-                        border=ft.border.all(2 if is_selected else 1, badge_color if is_selected else t["border"]),
-                        border_radius=8,
-                        padding=ft.padding.symmetric(horizontal=10, vertical=6),
-                        on_click=lambda e, it=item: select_pvz(it),
-                        content=ft.Row(
-                            [
-                                ft.Container(width=8, height=8, border_radius=4, bgcolor=badge_color),
-                                ft.Column(
-                                    [
-                                        ft.Row(
-                                            [
-                                                ft.Container(
-                                                    bgcolor=t["input_bg"],
-                                                    border=ft.border.all(1, badge_color),
-                                                    border_radius=4,
-                                                    padding=ft.padding.symmetric(horizontal=6, vertical=1),
-                                                    content=ft.Text(
-                                                        item.get("code", "") or "ПВЗ",
-                                                        size=11,
-                                                        weight=ft.FontWeight.BOLD,
-                                                        color=badge_color,
-                                                    ),
-                                                ),
-                                                ft.Text(
-                                                    item.get("type", ""),
-                                                    size=11,
-                                                    weight=_w_label(t),
-                                                    color=badge_color,
-                                                ),
-                                                ft.Text(
-                                                    "✓ ВЫБРАН" if is_selected else "",
-                                                    size=11,
-                                                    weight=ft.FontWeight.BOLD,
-                                                    color=badge_color,
-                                                ),
-                                                ft.Text(
-                                                    f"• {item.get('work_time', '')}" if item.get("work_time") else "",
-                                                    size=11,
-                                                    weight=_w_sub(t),
-                                                    color=t["text_secondary"],
-                                                ),
-                                            ],
-                                            spacing=6,
-                                            wrap=True,
-                                        ),
-                                        ft.Text(
-                                            item.get("address", ""),
-                                            size=13,
-                                            weight=ft.FontWeight.BOLD,
-                                            color=t["pvz_addr"],
-                                        ),
-                                    ],
-                                    spacing=2,
-                                    expand=True,
-                                ),
-                                ft.Icon(
-                                    ft.icons.CHECK_CIRCLE if is_selected else ft.icons.CHECK_CIRCLE_OUTLINE,
-                                    size=18,
-                                    color=badge_color,
-                                ),
-                            ],
-                            spacing=8,
-                        ),
-                    )
-                )
-
-            if matched_count > max_render:
-                pvz_list_view.controls.append(
-                    ft.Container(
-                        padding=8,
-                        content=ft.Text(
-                            f"Показаны первые {max_render} из {matched_count} пунктов — уточни улицу, дом или код ПВЗ в фильтре.",
-                            size=12,
-                            weight=_w_sub(t),
-                            color=t["text_secondary"],
-                        ),
-                    )
-                )
-            elif loaded_pvz and matched_count == 0:
-                pvz_list_view.controls.append(
-                    ft.Container(
-                        padding=10,
-                        content=ft.Text(
-                            "По фильтру ничего не найдено — нажми × в строке фильтра или выбери «Все» в типе пункта.",
-                            size=12,
-                            weight=_w_sub(t),
-                            color=t["accents"]["recip"],
-                        ),
-                    )
-                )
-            page.update()
-
-    btn_load_pvz = ft.ElevatedButton(
-        "Загрузить ПВЗ из интернета",
-        icon=ft.icons.CLOUD_DOWNLOAD,
-        bgcolor="#0f2922",
-        color="#34d399",
-        style=ft.ButtonStyle(
-            side=ft.BorderSide(1, "#34d399"),
-            shape=ft.RoundedRectangleBorder(radius=8),
-        ),
-    )
-
-    def start_pvz_fetch(city: str, target_code: str = "", target_addr: str = "", auto_select: bool = False):
-        nonlocal pvz_load_seq, last_fetched_city
-        pvz_load_seq += 1
-        my_seq = pvz_load_seq
-
-        city_clean = (city or "").strip()
-        if not city_clean:
-            pvz_status_text.value = "Сначала укажи «Город получателя» в блоке 1 — после этого загрузятся ПВЗ."
-            page.update()
-            return
-
-        last_fetched_city = city_clean.lower()
-        btn_load_pvz.disabled = True
-        pvz_status_text.value = f"Загружаю ПВЗ и постаматы для «{city_clean}»..."
-        page.update()
-
-        def worker():
-            nonlocal loaded_pvz
-            items, msg = fetch_cdek_pvz(city_clean)
-            if my_seq != pvz_load_seq:
-                return
-            loaded_pvz = items
-            btn_load_pvz.disabled = False
-
-            if auto_select and items and (target_code or target_addr):
-                best = _find_best_pvz(items, target_code, target_addr)
-                if best:
-                    tf_pvz_code.value = best.get("code", "")
-                    tf_pvz_address.value = best.get("address", "")
-                    tf_pvz_search.value = best.get("code", "") or best.get("address", "")
-                    dd_pvz_type_filter.value = "Все"
-                    dd_delivery_to.value = "В ПВЗ"
-                    pvz_type_label = best.get("type") or "ПВЗ"
-                    pvz_status_text.value = f"{msg} • Автовыбран {pvz_type_label}: {best.get('code')} ({best.get('address')})"
+                if rec_type == "ЮР. ЛИЦО":
+                    company_val = rec_company or rec_fio
+                    fio_val = rec_fio or rec_company
+                    _fill_after_label(page, "Наименование", company_val, section_title="Получатель")
+                    _close_autocomplete(page)
+                    _fill_after_label(page, "ФИО", fio_val, section_title="Получатель")
+                    _close_autocomplete(page)
                 else:
-                    tf_pvz_search.value = ""
-                    dd_pvz_type_filter.value = "Все"
-                    pvz_status_text.value = f"{msg} • Точный пункт не совпал, выбери из списка."
-            else:
-                pvz_status_text.value = msg
+                    _fill_after_label(page, "ФИО", rec_fio or rec_company, section_title="Получатель")
+                    _close_autocomplete(page)
 
-            render_pvz_list()
+                _fill_phone_in_section(page, "Получатель", order.get("recipient_phone", ""))
+                if order.get("recipient_email"):
+                    _fill_after_label(page, "Электронная почта", order["recipient_email"], section_title="Получатель")
 
-        threading.Thread(target=worker, daemon=True).start()
+                # --- ШАГ 6: БЛОК «ТОВАРЫ» ---
+                wlog("7. Заполняю товары (вес, габариты, описание груза)...")
+                _fill_after_label(page, "Вес", order.get("weight", "0.5"), section_title="Товары")
+                _fill_after_label(page, "Длина", order.get("length", "10"), section_title="Товары")
+                _fill_after_label(page, "Ширина", order.get("width", "5"), section_title="Товары")
+                _fill_after_label(page, "Высота", order.get("height", "2"), section_title="Товары")
+                _fill_cargo_description(page, order.get("description", "ПЛАТЫ"), wlog)
 
-    def on_load_pvz_click(_):
-        tf_pvz_search.value = ""
-        dd_pvz_type_filter.value = "Все"
-        start_pvz_fetch(
-            tf_city_to.value,
-            target_code=tf_pvz_code.value,
-            target_addr=tf_pvz_address.value,
-            auto_select=bool((tf_pvz_code.value or "").strip() or (tf_pvz_address.value or "").strip()),
-        )
-
-    def on_city_to_commit(_):
-        city_clean = (tf_city_to.value or "").strip()
-        if not city_clean or city_clean.lower() == last_fetched_city:
-            return
-        tf_pvz_search.value = ""
-        dd_pvz_type_filter.value = "Все"
-        start_pvz_fetch(
-            city_clean,
-            target_code=tf_pvz_code.value,
-            target_addr=tf_pvz_address.value,
-            auto_select=bool((tf_pvz_code.value or "").strip() or (tf_pvz_address.value or "").strip()),
-        )
-
-    tf_city_to.on_submit = on_city_to_commit
-    tf_city_to.on_blur = on_city_to_commit
-    btn_load_pvz.on_click = on_load_pvz_click
-    tf_pvz_search.on_change = render_pvz_list
-    dd_pvz_type_filter.on_change = render_pvz_list
-
-    # --- СПРАВОЧНИК ПОЛУЧАТЕЛЕЙ (ПРАВАЯ ПАНЕЛЬ) + РЕДАКТИРОВАНИЕ И БЕЗОПАСНОЕ УДАЛЕНИЕ ---
-    tf_search = styled_tf(
-        label="Поиск в базе",
-        hint_text="Фирма, ФИО, телефон или город...",
-        prefix_icon=ft.icons.SEARCH,
-        accent_key="recip",
-    )
-    recipients_list = ft.ListView(expand=True, spacing=7)
-
-    def apply_recipient(item: dict):
-        nonlocal loaded_pvz, last_fetched_city
-        norm = _normalize_recipient(item)
-        dd_rec_type.value = norm.get("recipient_type", "ФИЗ. ЛИЦО")
-        tf_rec_company.value = norm.get("company", "")
-        tf_rec_fio.value = norm.get("fio", "")
-        tf_rec_phone.value = norm.get("phone", "")
-        tf_rec_email.value = norm.get("email", "")
-        tf_city_to.value = norm.get("city_to", "")
-        tf_pvz_code.value = norm.get("pvz_code", "")
-        tf_pvz_address.value = norm.get("pvz_address", "")
-        dd_delivery_to.value = "В ПВЗ"
-        tariff = norm.get("tariff", "Экспресс дверь-склад")
-        if any(opt.key == tariff for opt in dd_tariff.options):
-            dd_tariff.value = tariff
-        else:
-            dd_tariff.value = "Экспресс дверь-склад"
-
-        if norm.get("time_from"):
-            tf_time_from.value = norm["time_from"]
-        if norm.get("time_to"):
-            tf_time_to.value = norm["time_to"]
-
-        tf_pvz_search.value = ""
-        dd_pvz_type_filter.value = "Все"
-        loaded_pvz = []
-        last_fetched_city = ""
-        pvz_list_view.controls.clear()
-        add_log(f"Загружен получатель: {norm.get('name')} — подтягиваю ПВЗ и постаматы...")
-        page.update()
-
-        if norm.get("city_to"):
-            start_pvz_fetch(
-                city=norm.get("city_to", ""),
-                target_code=norm.get("pvz_code", ""),
-                target_addr=norm.get("pvz_address", ""),
-                auto_select=True,
-            )
-
-    def open_edit_recipient_dialog(item: dict):
-        norm = _normalize_recipient(item)
-        orig_name = norm.get("name", "")
-        ed_type = ft.Dropdown(
-            label="Тип получателя",
-            value=norm.get("recipient_type", "ФИЗ. ЛИЦО"),
-            options=[ft.dropdown.Option("ФИЗ. ЛИЦО"), ft.dropdown.Option("ЮР. ЛИЦО")],
-            dense=True,
-        )
-        ed_company = ft.TextField(
-            label="Фирма / Компания",
-            value=norm.get("company", ""),
-            hint_text='Например: ООО "Замоскворечье"',
-            dense=True,
-        )
-        ed_fio = ft.TextField(
-            label="ФИО получателя",
-            value=norm.get("fio", ""),
-            hint_text="Если фамилии нет — подставится фирма",
-            dense=True,
-        )
-        ed_phone = ft.TextField(label="Телефон", value=norm.get("phone", ""), dense=True)
-        ed_email = ft.TextField(label="Электронная почта", value=norm.get("email", ""), dense=True)
-        ed_city = ft.TextField(label="Город получателя", value=norm.get("city_to", ""), dense=True)
-        ed_pvz_code = ft.TextField(label="Код ПВЗ", value=norm.get("pvz_code", ""), dense=True, width=140)
-        ed_pvz_addr = ft.TextField(label="Адрес ПВЗ", value=norm.get("pvz_address", ""), dense=True, expand=True)
-        ed_time_from = ft.TextField(label="Забор с", value=norm.get("time_from", "12:00"), dense=True, width=120)
-        ed_time_to = ft.TextField(label="Забор до", value=norm.get("time_to", "15:00"), dense=True, width=120)
-        cur_tariff = norm.get("tariff", "Экспресс дверь-склад")
-        if cur_tariff not in TARIFF_OPTIONS:
-            cur_tariff = "Экспресс дверь-склад"
-        ed_tariff = ft.Dropdown(
-            label="Тариф",
-            value=cur_tariff,
-            options=[ft.dropdown.Option(x) for x in TARIFF_OPTIONS],
-            dense=True,
-        )
-
-        def close_dlg(_=None):
-            page.close(dlg)
-
-        def delete_from_dlg(_):
-            nonlocal recipients
-            recipients = [r for r in recipients if r.get("name") != orig_name]
-            save_recipients(recipients)
-            refresh_recipients()
-            add_log(f"Удалён получатель из базы: {orig_name}")
-            page.close(dlg)
-
-        def save_dlg(_):
-            comp_val = (ed_company.value or "").strip()
-            fio_val = (ed_fio.value or "").strip()
-            if not comp_val and not fio_val:
-                return
-            updated = _normalize_recipient(
-                {
-                    "recipient_type": ed_type.value,
-                    "company": comp_val,
-                    "fio": fio_val,
-                    "phone": (ed_phone.value or "").strip(),
-                    "email": (ed_email.value or "").strip(),
-                    "city_to": (ed_city.value or "").strip(),
-                    "pvz_code": (ed_pvz_code.value or "").strip(),
-                    "pvz_address": (ed_pvz_addr.value or "").strip(),
-                    "time_from": (ed_time_from.value or "12:00").strip(),
-                    "time_to": (ed_time_to.value or "15:00").strip(),
-                    "delivery_to": "В ПВЗ",
-                    "tariff": ed_tariff.value,
-                }
-            )
-            nonlocal recipients
-            replaced = False
-            for idx, r in enumerate(recipients):
-                if r.get("name", "") == orig_name:
-                    recipients[idx] = updated
-                    replaced = True
-                    break
-            if not replaced:
-                recipients.insert(0, updated)
-            save_recipients(recipients)
-            refresh_recipients()
-
-            cur_active = (tf_rec_company.value or tf_rec_fio.value or "").strip().lower()
-            if cur_active == orig_name.strip().lower():
-                apply_recipient(updated)
-
-            add_log(f"Обновлён получатель в базе: {updated['name']}")
-            page.close(dlg)
-
-        dlg = ft.AlertDialog(
-            modal=True,
-            title=ft.Text("Редактировать получателя", weight=ft.FontWeight.BOLD),
-            content=ft.Container(
-                width=520,
-                content=ft.Column(
-                    [
-                        ed_type,
-                        ed_company,
-                        ed_fio,
-                        ft.Row([ed_phone, ed_email]),
-                        ed_city,
-                        ft.Row([ed_pvz_code, ed_pvz_addr]),
-                        ft.Row([ed_time_from, ed_time_to, ed_tariff]),
-                    ],
-                    tight=True,
-                    spacing=10,
-                ),
-            ),
-            actions=[
-                ft.TextButton(
-                    "Удалить клиента",
-                    icon=ft.icons.DELETE_OUTLINE,
-                    style=ft.ButtonStyle(color="#ef4444"),
-                    on_click=delete_from_dlg,
-                ),
-                ft.Container(expand=True),
-                ft.TextButton("Отмена", on_click=close_dlg),
-                ft.ElevatedButton("Сохранить", icon=ft.icons.SAVE, bgcolor="#10b981", color="#052e16", on_click=save_dlg),
-            ],
-            actions_alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-        )
-        page.open(dlg)
-
-    def refresh_recipients(_=None):
-        with ui_lock:
-            t = th()
-            query = (tf_search.value or "").strip().lower()
-            recipients_list.controls.clear()
-            for item in recipients:
-                haystack = " ".join(
-                    [
-                        item.get("name", ""),
-                        item.get("company", ""),
-                        item.get("fio", ""),
-                        item.get("phone", ""),
-                        item.get("city_to", ""),
-                    ]
-                ).lower()
-                if query and query not in haystack:
-                    continue
-
-                comp = (item.get("company") or "").strip()
-                fio = (item.get("fio") or "").strip()
-                city = (item.get("city_to") or "").strip()
-                title_text = comp or fio or item.get("name", "")
-                if comp and fio and comp.lower() != fio.lower():
-                    sub_text = f"{fio} • {city}" if city else fio
-                else:
-                    sub_text = city
-
-                is_org = item.get("recipient_type") == "ЮР. ЛИЦО"
-                recipients_list.controls.append(
-                    ft.Container(
-                        bgcolor=t["item_bg"],
-                        border=ft.border.all(1, t["border"]),
-                        border_radius=9,
-                        padding=ft.padding.symmetric(horizontal=12, vertical=10),
-                        content=ft.Row(
-                            [
-                                ft.Icon(
-                                    ft.icons.BUSINESS if is_org else ft.icons.PERSON,
-                                    size=19,
-                                    color=t["accents"]["recip"],
-                                ),
-                                ft.Column(
-                                    [
-                                        ft.Text(
-                                            title_text,
-                                            size=14,
-                                            weight=_w_label(t),
-                                            color=t["text_primary"],
-                                        ),
-                                        ft.Text(
-                                            sub_text,
-                                            size=12,
-                                            weight=_w_sub(t),
-                                            color=t["text_secondary"],
-                                        ),
-                                    ],
-                                    spacing=2,
-                                    expand=True,
-                                ),
-                                ft.IconButton(
-                                    icon=ft.icons.EDIT,
-                                    icon_size=18,
-                                    icon_color=t["accents"]["order"],
-                                    tooltip="Редактировать / удалить получателя",
-                                    on_click=lambda e, it=item: open_edit_recipient_dialog(it),
-                                ),
-                            ],
-                            spacing=6,
-                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                        ),
-                        on_click=lambda e, it=item: apply_recipient(it),
-                    )
-                )
-            recipients_header.value = f"Справочник получателей ({len(recipients)})"
-            page.update()
-
-    def save_current_to_base(_=None, silent: bool = False):
-        comp_val = tf_rec_company.value.strip()
-        fio_val = tf_rec_fio.value.strip()
-        if not comp_val and not fio_val:
-            if not silent:
-                add_log("Введи фирму или ФИО получателя, чтобы сохранить в базу.")
-            return
-        new_item = _normalize_recipient(
-            {
-                "recipient_type": dd_rec_type.value,
-                "company": comp_val,
-                "fio": fio_val,
-                "phone": tf_rec_phone.value.strip(),
-                "email": tf_rec_email.value.strip(),
-                "city_to": tf_city_to.value.strip(),
-                "pvz_code": tf_pvz_code.value.strip(),
-                "pvz_address": tf_pvz_address.value.strip(),
-                "time_from": tf_time_from.value.strip() or "12:00",
-                "time_to": tf_time_to.value.strip() or "15:00",
-                "delivery_to": "В ПВЗ",
-                "tariff": dd_tariff.value,
-            }
-        )
-        tf_rec_company.value = new_item["company"]
-        tf_rec_fio.value = new_item["fio"]
-
-        nonlocal recipients
-        key_low = new_item["name"].strip().lower()
-        recipients = [r for r in recipients if r.get("name", "").strip().lower() != key_low]
-        recipients.insert(0, new_item)
-        save_recipients(recipients)
-        refresh_recipients()
-        if not silent:
-            add_log(f"Сохранено в справочник: {new_item['name']}")
-
-    def clear_recipient_fields(_):
-        nonlocal loaded_pvz, last_fetched_city
-        tf_rec_company.value = ""
-        tf_rec_fio.value = ""
-        tf_rec_phone.value = ""
-        tf_rec_email.value = ""
-        tf_city_to.value = ""
-        tf_pvz_code.value = ""
-        tf_pvz_address.value = ""
-        tf_pvz_search.value = ""
-        dd_pvz_type_filter.value = "Все"
-        loaded_pvz = []
-        last_fetched_city = ""
-        pvz_list_view.controls.clear()
-        pvz_status_text.value = "Сначала укажи «Город получателя» в блоке 1 — ПВЗ и постаматы загрузятся автоматически."
-        add_log("Поля получателя очищены — можно вводить нового клиента.")
-        page.update()
-
-    tf_search.on_change = refresh_recipients
-    recipients_header = ft.Text(
-        f"Справочник получателей ({len(recipients)})",
-        size=15,
-        weight=ft.FontWeight.BOLD,
-        color=th()["accents"]["recip"],
-    )
-    themed_accent_texts.append((recipients_header, "recip"))
-
-    # --- ЗАКРЕПЛЁННАЯ КНОПКА «СОЗДАТЬ ЗАКАЗ» + ПЕРЕКЛЮЧАТЕЛЬ ОЧЕРЕДИ + СТАТУС ---
-    queue_badge_text = ft.Text("Окна: 0 (свободно)", size=13, weight=ft.FontWeight.BOLD, color="#34d399")
-    queue_badge = ft.Container(
-        bgcolor="#0f2922",
-        border=ft.border.all(1, "#10b981"),
-        border_radius=10,
-        padding=ft.padding.symmetric(horizontal=12, vertical=14),
-        content=ft.Row(
-            [
-                ft.Icon(ft.icons.LAYERS, size=18, color="#34d399"),
-                queue_badge_text,
-            ],
-            spacing=6,
-        ),
-    )
-
-    btn_queue_toggle = ft.ElevatedButton(
-        text="Очередь: ВЫКЛ",
-        icon=ft.icons.OPEN_IN_NEW,
-        bgcolor="#0c2538",
-        color="#38bdf8",
-        height=52,
-        tooltip="Очередь отключена: заказы запускаются одновременно в разных окнах. Нажми, чтобы включить очередь по одному.",
-        style=ft.ButtonStyle(
-            side=ft.BorderSide(1.5, "#38bdf8"),
-            shape=ft.RoundedRectangleBorder(radius=10),
-            text_style=ft.TextStyle(weight=ft.FontWeight.BOLD, size=13),
-        ),
-    )
-
-    btn_run = ft.ElevatedButton(
-        text="СОЗДАТЬ ЗАКАЗ И РАСПЕЧАТАТЬ НАКЛАДНУЮ",
-        icon=ft.icons.LOCAL_SHIPPING,
-        bgcolor="#10b981",
-        color="#052e16",
-        height=52,
-        style=ft.ButtonStyle(
-            shape=ft.RoundedRectangleBorder(radius=10),
-            text_style=ft.TextStyle(weight=ft.FontWeight.BOLD, size=15),
-        ),
-        expand=True,
-    )
-
-    def update_queue_badge():
-        with queue_lock:
-            enabled = queue_state["enabled"]
-            active_jobs = list(queue_state["active_jobs"])
-            pending = queue_state["pending"]
-
-        with ui_lock:
-            if enabled:
-                btn_queue_toggle.text = "Очередь: ВКЛ"
-                btn_queue_toggle.icon = ft.icons.FORMAT_LIST_NUMBERED
-                btn_queue_toggle.bgcolor = "#2a2210"
-                btn_queue_toggle.color = "#fbbf24"
-                btn_queue_toggle.tooltip = (
-                    "Очередь включена: заказы выполняются строго по одному. "
-                    "Нажми, чтобы отключить и запускать сразу в разных окнах."
-                )
-                btn_queue_toggle.style = ft.ButtonStyle(
-                    side=ft.BorderSide(1.5, "#fbbf24"),
-                    shape=ft.RoundedRectangleBorder(radius=10),
-                    text_style=ft.TextStyle(weight=ft.FontWeight.BOLD, size=13),
-                )
-            else:
-                btn_queue_toggle.text = "Очередь: ВЫКЛ"
-                btn_queue_toggle.icon = ft.icons.OPEN_IN_NEW
-                btn_queue_toggle.bgcolor = "#0c2538"
-                btn_queue_toggle.color = "#38bdf8"
-                btn_queue_toggle.tooltip = (
-                    "Очередь отключена: заказы запускаются одновременно в разных окнах. "
-                    "Нажми, чтобы включить очередь по одному."
-                )
-                btn_queue_toggle.style = ft.ButtonStyle(
-                    side=ft.BorderSide(1.5, "#38bdf8"),
-                    shape=ft.RoundedRectangleBorder(radius=10),
-                    text_style=ft.TextStyle(weight=ft.FontWeight.BOLD, size=13),
-                )
-
-            n_active = len(active_jobs)
-            if n_active == 0 and pending == 0:
-                queue_badge_text.value = "Очередь: 0 (свободно)" if enabled else "Окна: 0 (свободно)"
-                queue_badge.bgcolor = "#0f2922"
-                queue_badge.border = ft.border.all(1, "#10b981")
-                queue_badge_text.color = "#34d399"
-            elif n_active == 1:
-                short_name = active_jobs[0][:18] + ("…" if len(active_jobs[0]) > 18 else "")
-                if enabled or pending > 0:
-                    queue_badge_text.value = f"В работе: {short_name} | Очередь: {pending}"
-                else:
-                    queue_badge_text.value = f"В работе: {short_name} (1 окно)"
-                queue_badge.bgcolor = "#2a2210"
-                queue_badge.border = ft.border.all(1, "#fbbf24")
-                queue_badge_text.color = "#fbbf24"
-            else:
-                win_str = _plural_windows(n_active)
-                if pending > 0:
-                    queue_badge_text.value = f"В работе: {win_str} | Очередь: {pending}"
-                else:
-                    queue_badge_text.value = f"В работе: {win_str}"
-                queue_badge.bgcolor = "#2a2210"
-                queue_badge.border = ft.border.all(1, "#fbbf24")
-                queue_badge_text.color = "#fbbf24"
-
-            page.update()
-
-    def on_queue_toggle(_):
-        with queue_lock:
-            queue_state["enabled"] = not queue_state["enabled"]
-            is_on = queue_state["enabled"]
-        update_queue_badge()
-        if is_on:
-            add_log("Режим очереди ВКЛЮЧЁН — заказы будут оформляться по одному.")
-        else:
-            add_log("Режим очереди ОТКЛЮЧЁН — заказы запускаются сразу одновременно в разных окнах.")
-
-    btn_queue_toggle.on_click = on_queue_toggle
-
-    def _execute_order_job(payload: dict, from_queue: bool):
-        rec_label = payload.get("recipient_company") or payload.get("recipient_fio") or "Заказ"
-        city_to = payload.get("city_to", "")
-        with queue_lock:
-            if from_queue:
-                queue_state["pending"] = max(0, queue_state["pending"] - 1)
-            queue_state["active_jobs"].append(rec_label)
-        update_queue_badge()
-        add_log(f"=== Старт заказа: {rec_label} ({city_to}) ===")
-        try:
-            run_cdek_order(payload, add_log)
-        except Exception as exc:
-            err_msg = str(exc)
-            add_log(f"❌ НЕ ПРОВЕЛАСЬ / НЕ РАСПЕЧАТАЛАСЬ [{rec_label}]: {err_msg}", is_error=True)
-            show_order_error_alert(rec_label, city_to, err_msg)
-        finally:
-            with queue_lock:
-                if rec_label in queue_state["active_jobs"]:
-                    queue_state["active_jobs"].remove(rec_label)
-            refresh_history()
-            refresh_tracks()
-            update_queue_badge()
-
-    def queue_worker_loop():
-        while True:
-            payload = order_queue.get()
-            try:
-                _execute_order_job(payload, from_queue=True)
-            finally:
-                order_queue.task_done()
-
-    threading.Thread(target=queue_worker_loop, daemon=True).start()
-
-    def on_run_click(_):
-        rec_type = dd_rec_type.value
-        rec_company = tf_rec_company.value.strip()
-        rec_fio = tf_rec_fio.value.strip()
-
-        if rec_type == "ЮР. ЛИЦО":
-            if rec_company and not rec_fio:
-                rec_fio = rec_company
-            elif rec_fio and not rec_company:
-                rec_company = rec_fio
-
-        rec_key = (rec_company or rec_fio).strip()
-        if cb_auto_save.value and rec_key:
-            exists = any(r.get("name", "").strip().lower() == rec_key.lower() for r in recipients)
-            if not exists:
-                save_current_to_base(silent=True)
-
-        order_payload = {
-            "login": tf_login.value,
-            "password": tf_password.value,
-            "role": dd_role.value,
-            "payer": dd_payer.value,
-            "cost_center": tf_cost_center.value,
-            "city_from": tf_city_from.value,
-            "city_to": tf_city_to.value,
-            "sender_fio": tf_sender_fio.value,
-            "sender_phone": tf_sender_phone.value,
-            "recipient_type": rec_type,
-            "recipient_company": rec_company,
-            "recipient_fio": rec_fio,
-            "recipient_phone": tf_rec_phone.value,
-            "recipient_email": tf_rec_email.value,
-            "weight": tf_weight.value,
-            "length": tf_length.value,
-            "width": tf_width.value,
-            "height": tf_height.value,
-            "description": tf_desc.value,
-            "pickup_from": "КУРЬЕР ЗАБЕРЁТ ПО АДРЕСУ",
-            "delivery_to": "В ПВЗ",
-            "tariff": dd_tariff.value,
-            "use_insurance": cb_insurance.value,
-            "declared_value": tf_declared.value,
-            "pickup_address": tf_pickup_address.value,
-            "courier_comment": tf_courier_comment.value,
-            "pickup_date": tf_pickup_date.value,
-            "time_from": tf_time_from.value,
-            "time_to": tf_time_to.value,
-            "need_attorney": cb_attorney.value,
-            "need_id_doc": cb_id_doc.value,
-            "pvz_code": tf_pvz_code.value,
-            "pvz_address": tf_pvz_address.value,
-            "order_comment": tf_order_comment.value,
-        }
-
-        with queue_lock:
-            use_queue = queue_state["enabled"]
-            if use_queue:
-                queue_state["pending"] += 1
-                pos = queue_state["pending"]
-            else:
-                pos = 0
-
-        if use_queue:
-            order_queue.put(order_payload)
-            add_log(f"+ Добавлен в очередь (#{pos}): {rec_key or 'Без имени'} — {tf_city_to.value}")
-            update_queue_badge()
-        else:
-            add_log(f"⚡ Запуск в отдельном окне: {rec_key or 'Без имени'} — {tf_city_to.value}")
-            threading.Thread(target=_execute_order_job, args=(order_payload, False), daemon=True).start()
-
-    btn_run.on_click = on_run_click
-
-    # --- КАРТОЧКИ СЕКЦИЙ ---
-    def section_card(title: str, icon, accent_key: str, controls: list, highlight: bool = False):
-        t = th()
-        accent = t["accents"][accent_key]
-        ic = ft.Icon(icon, color=accent, size=22 if highlight else 20)
-        tx = ft.Text(title, size=16 if highlight else 15, weight=ft.FontWeight.BOLD, color=accent)
-        if highlight:
-            card_bg = t.get("recip_card_bg", t["card_bg"])
-            card_border = ft.border.only(
-                left=ft.BorderSide(6, accent),
-                top=ft.BorderSide(2, accent),
-                right=ft.BorderSide(2, accent),
-                bottom=ft.BorderSide(2, accent),
-            )
-        else:
-            card_bg = t["card_bg"]
-            card_border = ft.border.only(
-                left=ft.BorderSide(4, accent),
-                top=ft.BorderSide(1, t["border"]),
-                right=ft.BorderSide(1, t["border"]),
-                bottom=ft.BorderSide(1, t["border"]),
-            )
-        box = ft.Container(
-            bgcolor=card_bg,
-            border_radius=12,
-            border=card_border,
-            padding=16,
-            content=ft.Column([ft.Row([ic, tx], spacing=8), *controls], spacing=12),
-        )
-        themed_section_cards.append((box, ic, tx, accent_key, highlight))
-        return box
-
-    def sub_card(title: str, icon, accent_key: str, controls: list):
-        t = th()
-        accent = t["accents"][accent_key]
-        ic = ft.Icon(icon, color=accent, size=17)
-        tx = ft.Text(title, size=13, weight=ft.FontWeight.BOLD, color=accent)
-        box = ft.Container(
-            bgcolor=t["subcard_bg"],
-            border_radius=10,
-            border=ft.border.all(1, accent),
-            padding=12,
-            content=ft.Column([ft.Row([ic, tx], spacing=6), *controls], spacing=10),
-        )
-        themed_sub_cards.append((box, ic, tx, accent_key))
-        return box
-
-    # --- ШАПКА ---
-    header_title = ft.Text('ООО «ЭЛЕКТРОКОННЕКТ» — СДЭК', size=18, weight=ft.FontWeight.BOLD, color=th()["text_primary"])
-    header_subtitle = ft.Text(
-        "ИНН 5408154542 • Параллельно / Очередь • Всегда в ПВЗ • Автопечать 3 копий",
-        size=12,
-        weight=_w_sub(th()),
-        color=th()["text_secondary"],
-    )
-    themed_primary_texts.append(header_title)
-    themed_secondary_texts.append(header_subtitle)
-
-    top_header_card = ft.Container(
-        bgcolor=th()["card_bg"],
-        border_radius=12,
-        padding=14,
-        border=ft.border.all(1, th()["border"]),
-        content=ft.Row(
-            [
-                ft.Icon(ft.icons.LOCAL_SHIPPING, color="#10b981", size=30),
-                ft.Column([header_title, header_subtitle], spacing=2, expand=True),
-                ft.OutlinedButton("Новый клиент", icon=ft.icons.CLEAR_ALL, on_click=clear_recipient_fields),
-                ft.ElevatedButton(
-                    "Сохранить в базу",
-                    icon=ft.icons.PERSON_ADD,
-                    bgcolor="#2a2210",
-                    color="#fbbf24",
-                    style=ft.ButtonStyle(
-                        side=ft.BorderSide(1, "#fbbf24"),
-                        shape=ft.RoundedRectangleBorder(radius=8),
-                    ),
-                    on_click=save_current_to_base,
-                ),
-            ],
-            spacing=8,
-        ),
-    )
-
-    pvz_section_label = ft.Text(
-        "Доставить в ПВЗ / Постамат",
-        size=13,
-        weight=ft.FontWeight.BOLD,
-        color=th()["accents"]["ship"],
-    )
-    themed_accent_texts.append((pvz_section_label, "ship"))
-
-    pvz_divider = ft.Divider(height=1, color=th()["border"])
-    themed_dividers.append(pvz_divider)
-
-    pvz_box_container = ft.Container(
-        bgcolor=th()["input_bg"],
-        border_radius=8,
-        padding=6,
-        border=ft.border.all(1, th()["border"]),
-        content=pvz_list_view,
-    )
-
-    # --- ВКЛАДКА 1: ОФОРМЛЕНИЕ ---
-    scrollable_form = ft.Column(
-        scroll=ft.ScrollMode.AUTO,
-        expand=True,
-        spacing=15,
-        controls=[
-            top_header_card,
-            section_card(
-                "1. О ЗАКАЗЕ И ДОСТУП",
-                ft.icons.ASSIGNMENT,
-                "order",
-                [
-                    sub_card("Доступ в личный кабинет lk.cdek.ru", ft.icons.LOCK_OPEN, "order", [ft.Row([tf_login, tf_password])]),
-                    ft.Row([dd_role, dd_payer, tf_cost_center]),
-                    ft.Row([tf_city_from, tf_city_to]),
-                ],
-            ),
-            section_card(
-                "2. ОТПРАВИТЕЛЬ",
-                ft.icons.OUTBOX,
-                "sender",
-                [
-                    ft.Row([tf_sender_company, tf_sender_fio, tf_sender_phone]),
-                ],
-            ),
-            section_card(
-                "3. ПОЛУЧАТЕЛЬ",
-                ft.icons.MOVE_TO_INBOX,
-                "recip",
-                [
-                    ft.Row([dd_rec_type, tf_rec_company, tf_rec_fio]),
-                    ft.Row([tf_rec_phone, tf_rec_email]),
-                ],
-                highlight=True,
-            ),
-            section_card(
-                "4. ТОВАРЫ, ТАРИФ И ДОП. УСЛУГИ",
-                ft.icons.INVENTORY_2,
-                "goods",
-                [
-                    ft.Row([tf_weight, tf_length, tf_width, tf_height, tf_desc]),
-                    ft.Row([dd_pickup_from, dd_delivery_to, dd_tariff]),
-                    ft.Row([cb_insurance, tf_declared]),
-                ],
-            ),
-            section_card(
-                "5. ИНФОРМАЦИЯ ОБ ОТПРАВЛЕНИИ (ЗАБОР И ПВЗ)",
-                ft.icons.LOCATION_ON,
-                "ship",
-                [
-                    ft.Row([tf_pickup_address, tf_courier_comment]),
-                    ft.Row(
-                        [
-                            tf_pickup_date,
-                            ft.OutlinedButton("Сегодня", on_click=lambda _: set_date(today)),
-                            ft.OutlinedButton("Завтра", on_click=lambda _: set_date(tomorrow)),
-                            tf_time_from,
-                            tf_time_to,
-                            ft.OutlinedButton("12:00-15:00", on_click=lambda _: set_interval("12:00", "15:00")),
-                            ft.OutlinedButton("13:30-18:00", on_click=lambda _: set_interval("13:30", "18:00")),
-                        ],
-                        wrap=True,
-                    ),
-                    ft.Row([cb_attorney, cb_id_doc], wrap=True),
-                    pvz_divider,
-                    pvz_section_label,
-                    ft.Row([tf_pvz_code, tf_pvz_address, btn_load_pvz]),
-                    ft.Row([tf_pvz_search, dd_pvz_type_filter]),
-                    pvz_status_text,
-                    pvz_box_container,
-                ],
-            ),
-            section_card(
-                "6. КОММЕНТАРИЙ К ЗАКАЗУ",
-                ft.icons.COMMENT,
-                "comment",
-                [tf_order_comment, cb_auto_save],
-            ),
-        ],
-    )
-
-    log_container = ft.Container(
-        bgcolor=th()["log_bg"],
-        border_radius=8,
-        padding=6,
-        content=log_view,
-    )
-
-    pinned_footer = ft.Container(
-        bgcolor=th()["footer_bg"],
-        border_radius=12,
-        padding=12,
-        border=ft.border.all(1, "#10b981"),
-        content=ft.Column([ft.Row([btn_run, btn_queue_toggle, queue_badge], spacing=10), log_container], spacing=8),
-    )
-
-    order_tab = ft.Column(expand=True, spacing=10, controls=[scrollable_form, pinned_footer])
-
-    # --- ВКЛАДКА 2: ТРЕКИ (СТАТИСТИКА ПО ДНЯМ С КОПИРОВАНИЕМ) ---
-    tracks_title = ft.Text(
-        "Треки ООО «ЭЛЕКТРОконнект» (0)",
-        size=18,
-        weight=ft.FontWeight.BOLD,
-        color=th()["text_primary"],
-    )
-    themed_primary_texts.append(tracks_title)
-    tracks_list = ft.ListView(expand=True, spacing=12)
-    tracks_all_lines_ref = {"lines": []}
-
-    def copy_all_tracks(_):
-        lines = tracks_all_lines_ref["lines"]
-        if not lines:
-            return
-        copy_to_clipboard("\n".join(lines), f"Скопированы все треки ({len(lines)} шт.)")
-
-    btn_copy_all_tracks = ft.ElevatedButton(
-        "КОПИРОВАТЬ ВСЁ",
-        icon=ft.icons.CONTENT_COPY,
-        bgcolor="#10b981",
-        color="#052e16",
-        style=ft.ButtonStyle(
-            shape=ft.RoundedRectangleBorder(radius=20),
-            text_style=ft.TextStyle(weight=ft.FontWeight.BOLD, size=12),
-        ),
-        on_click=copy_all_tracks,
-    )
-
-    btn_clear_tracks = ft.OutlinedButton(
-        "Очистить",
-        icon=ft.icons.DELETE_OUTLINE,
-        style=ft.ButtonStyle(
-            color="#ef4444",
-            side=ft.BorderSide(1, "#ef4444"),
-            shape=ft.RoundedRectangleBorder(radius=20),
-        ),
-        on_click=confirm_clear_history,
-    )
-
-    def refresh_tracks(_=None):
-        with ui_lock:
-            t = th()
-            hist = load_history()
-            tracks_list.controls.clear()
-
-            grouped: dict[str, list[dict]] = {}
-            for h in hist:
-                day_k = _entry_day_key(h)
-                grouped.setdefault(day_k, []).append(h)
-
-            def _parse_day(ds: str):
+                wlog("-> Опускаюсь вниз и жду загрузку тарифов...")
+                page.evaluate("window.scrollBy(0, 500)")
                 try:
-                    return datetime.datetime.strptime(ds, "%d.%m.%Y").date()
+                    page.wait_for_selector("text=Тарифы", timeout=15000)
                 except Exception:
-                    return datetime.date.min
+                    page.wait_for_timeout(2000)
 
-            sorted_days = sorted(grouped.keys(), key=_parse_day, reverse=True)
-            all_lines: list[str] = []
-            total_cnt = 0
+                # --- ШАГ 7: БЛОК «ТАРИФЫ» (ЖЁСТКО: КУРЬЕР ЗАБЕРЁТ ПО АДРЕСУ -> В ПВЗ) ---
+                _select_tariff_door_to_pvz(page, order.get("tariff", "Экспресс дверь-склад"), wlog)
 
-            for day_k in sorted_days:
-                items = grouped[day_k]
-                day_lines = [_format_track_line(it) for it in items if _format_track_line(it)]
-                if not day_lines:
-                    continue
-                total_cnt += len(day_lines)
-                all_lines.extend(day_lines)
+                # --- ШАГ 8: ДОПОЛНИТЕЛЬНЫЕ УСЛУГИ ---
+                if order.get("use_insurance") and order.get("declared_value"):
+                    wlog(f"9. Указываю объявленную стоимость ({order['declared_value']})...")
+                    _fill_declared_value(page, order["declared_value"], wlog)
 
-                rows_ui = []
-                for line in day_lines:
-                    rows_ui.append(
-                        ft.Row(
-                            [
-                                ft.Text(
-                                    line,
-                                    size=15,
-                                    weight=ft.FontWeight.BOLD,
-                                    color=t["text_primary"],
-                                    selectable=True,
-                                    expand=True,
-                                ),
-                                ft.IconButton(
-                                    icon=ft.icons.CONTENT_COPY,
-                                    icon_size=17,
-                                    icon_color=t["text_secondary"],
-                                    tooltip="Копировать строку",
-                                    on_click=lambda e, ln=line: copy_to_clipboard(ln, f"Скопировано: {ln}"),
-                                ),
-                            ],
-                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                # --- ШАГ 9: ИНФОРМАЦИЯ ОБ ОТПРАВЛЕНИИ ---
+                wlog(f"10. Заполняю адрес, дату ({pickup_date}) и время забора ({time_from}-{time_to})...")
+                _fill_after_label(
+                    page,
+                    "Адрес",
+                    order.get("pickup_address", "Сущёвская, 21, офис 426"),
+                    section_title="Информация об отправлении",
+                )
+                if order.get("courier_comment"):
+                    _fill_after_label(
+                        page,
+                        "Комментарий для курьера",
+                        order["courier_comment"],
+                        section_title="Информация об отправлении",
+                    )
+                _fill_after_label(
+                    page,
+                    "Дата и время забора",
+                    pickup_date,
+                    section_title="Информация об отправлении",
+                    press_tab=True,
+                )
+                _select_pickup_time(page, time_from, time_to, wlog)
+
+                if order.get("need_attorney"):
+                    _click_in_section(page, "Информация об отправлении", "Курьеру необходима доверенность", timeout=1500)
+                if order.get("need_id_doc"):
+                    _click_in_section(
+                        page,
+                        "Информация об отправлении",
+                        "Курьеру необходим документ удостоверяющий личность",
+                        timeout=1500,
+                    )
+
+                # --- ШАГ 10: ВЫБОР ПВЗ ---
+                pvz_query = (order.get("pvz_code") or order.get("pvz_address") or "").strip()
+                if pvz_query:
+                    _select_pvz_on_cdek(page, order.get("pvz_code", ""), order.get("pvz_address", ""), wlog)
+
+                # --- ШАГ 11: КОММЕНТАРИЙ К ЗАКАЗУ (УПД) ---
+                wlog("12. Заполняю комментарий к заказу...")
+                if order.get("order_comment"):
+                    _fill_order_comment(page, order["order_comment"], wlog)
+
+                # Обновляем снимок старых треков прямо перед отправкой (защита при параллельных окнах)
+                known_tracks |= _load_known_tracks()
+
+                # --- ШАГ 12: ЗАМОК 2 — СОЗДАНИЕ ЗАКАЗА С ЖЁСТКОЙ ПРОВЕРКОЙ ---
+                wlog("13. Нажимаю «СОЗДАТЬ ЗАКАЗ» и проверяю подтверждение СДЭК...")
+                created_ok, expected_track = _submit_order_and_verify(page, known_tracks, wlog)
+                if not created_ok:
+                    raise RuntimeError("Заказ НЕ проведён в СДЭК и НЕ распечатан (см. причину выше).")
+
+                # --- ШАГ 13: ЗАМОК 3 — ТОЛЬКО НОВЫЙ ТРЕК + СВЕРКА ПОЛУЧАТЕЛЯ ---
+                pdf_path, track_number = _download_waybill_from_order_list(
+                    page,
+                    context,
+                    copies=3,
+                    log=wlog,
+                    known_tracks=known_tracks,
+                    order=order,
+                    expected_track=expected_track,
+                    slot_id=slot_id,
+                )
+
+                if not track_number:
+                    raise RuntimeError("Заказ НЕ появился в СДЭК — печать заблокирована, чтобы не напечатать чужую накладную!")
+
+                if not pdf_path:
+                    raise RuntimeError(f"Заказ {track_number} создан, но PDF накладной не скачался — накладная НЕ распечатана!")
+
+                # --- ШАГ 14: ЗАМОК 4 — ФИНАЛЬНЫЙ ЗАПРЕТ НА ДУБЛЬ ТРЕКА ПЕРЕД ПРИНТЕРОМ ---
+                with _HISTORY_LOCK:
+                    existing_on_disk = _load_history_tracks_unlocked()
+                    if track_number in existing_on_disk or track_number in known_tracks:
+                        try:
+                            os.remove(pdf_path)
+                        except Exception:
+                            pass
+                        raise RuntimeError(
+                            f"ОБНАРУЖЕН ДУБЛЬ ТРЕКА {track_number} — печать ЗАБЛОКИРОВАНА, накладная НЕ распечатана!"
                         )
+
+                with _PRINT_LOCK:
+                    ok, msg = print_pdf_silent(pdf_path)
+                wlog(f"-> {msg}")
+
+                if not ok:
+                    raise RuntimeError(f"Заказ {track_number} создан, но НЕ распечатался ({msg})!")
+
+                with _HISTORY_LOCK:
+                    add_history_entry(
+                        {
+                            "recipient": order.get("recipient_company") or order.get("recipient_fio", ""),
+                            "city_to": order.get("city_to", ""),
+                            "date": pickup_date,
+                            "tariff": order.get("tariff", ""),
+                            "pvz": pvz_query,
+                            "track": track_number,
+                            "pdf": os.path.basename(pdf_path),
+                            "printed": True,
+                        }
                     )
 
-                day_text_blob = "\n".join(day_lines)
-                day_card = ft.Container(
-                    bgcolor=t["card_bg"],
-                    border=ft.border.all(1, t["border"]),
-                    border_radius=12,
-                    padding=ft.padding.symmetric(horizontal=16, vertical=14),
-                    content=ft.Column(
-                        [
-                            ft.Row(
-                                [
-                                    ft.Icon(ft.icons.CALENDAR_TODAY, size=15, color="#10b981"),
-                                    ft.Text(
-                                        _format_day_title(day_k, len(day_lines)),
-                                        size=15,
-                                        weight=ft.FontWeight.BOLD,
-                                        color=t["text_primary"],
-                                        expand=True,
-                                    ),
-                                    ft.ElevatedButton(
-                                        "КОПИРОВАТЬ ВСЁ ЗА ДЕНЬ",
-                                        icon=ft.icons.CONTENT_COPY,
-                                        bgcolor="#10b981",
-                                        color="#052e16",
-                                        height=34,
-                                        style=ft.ButtonStyle(
-                                            shape=ft.RoundedRectangleBorder(radius=20),
-                                            text_style=ft.TextStyle(weight=ft.FontWeight.BOLD, size=12),
-                                        ),
-                                        on_click=lambda e, blob=day_text_blob, dk=day_k, n=len(day_lines): copy_to_clipboard(
-                                            blob, f"Скопировано за {dk} ({n} шт.)"
-                                        ),
-                                    ),
-                                ],
-                                spacing=8,
-                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                            ),
-                            ft.Divider(height=1, color=t["border"]),
-                            ft.Column(rows_ui, spacing=4),
-                        ],
-                        spacing=10,
-                    ),
-                )
-                tracks_list.controls.append(day_card)
-
-            tracks_all_lines_ref["lines"] = all_lines
-            tracks_title.value = f"Треки ООО «ЭЛЕКТРОконнект» ({total_cnt})"
-
-            if total_cnt == 0:
-                tracks_list.controls.append(
-                    ft.Container(
-                        padding=20,
-                        content=ft.Text(
-                            "Пока нет оформленных отправлений. После создания заказа трек-номер появится здесь автоматически.",
-                            size=14,
-                            weight=_w_sub(t),
-                            color=t["text_secondary"],
-                        ),
-                    )
-                )
-            page.update()
-
-    tracks_divider = ft.Divider(height=1, color=th()["border"])
-    themed_dividers.append(tracks_divider)
-
-    tracks_tab = ft.Column(
-        expand=True,
-        spacing=12,
-        controls=[
-            ft.Row(
-                [
-                    ft.Icon(ft.icons.RECEIPT_LONG, color="#10b981", size=24),
-                    tracks_title,
-                    ft.Container(expand=True),
-                    btn_clear_tracks,
-                    btn_copy_all_tracks,
-                    ft.IconButton(
-                        icon=ft.icons.REFRESH,
-                        icon_color="#10b981",
-                        tooltip="Обновить список треков",
-                        on_click=refresh_tracks,
-                    ),
-                ],
-                spacing=8,
-                vertical_alignment=ft.CrossAxisAlignment.CENTER,
-            ),
-            tracks_divider,
-            tracks_list,
-        ],
-    )
-
-    # --- ВКЛАДКА 3: ИСТОРИЯ ---
-    history_list = ft.ListView(expand=True, spacing=10)
-    history_title = ft.Text("История оформленных накладных", size=18, weight=ft.FontWeight.BOLD, color=th()["text_primary"])
-    themed_primary_texts.append(history_title)
-
-    btn_clear_history = ft.OutlinedButton(
-        "Очистить историю",
-        icon=ft.icons.DELETE_OUTLINE,
-        style=ft.ButtonStyle(
-            color="#ef4444",
-            side=ft.BorderSide(1, "#ef4444"),
-            shape=ft.RoundedRectangleBorder(radius=20),
-        ),
-        on_click=confirm_clear_history,
-    )
-
-    def refresh_history():
-        with ui_lock:
-            t = th()
-            history_list.controls.clear()
-            items = load_history()
-            if not items:
-                history_list.controls.append(
-                    ft.Container(
-                        padding=20,
-                        content=ft.Text(
-                            "История пуста.",
-                            size=14,
-                            weight=_w_sub(t),
-                            color=t["text_secondary"],
-                        ),
-                    )
-                )
-                return
-
-            for h in items:
-                track_part = f"Трек: {h['track']} • " if h.get("track") else ""
-                history_list.controls.append(
-                    ft.Container(
-                        bgcolor=t["card_bg"],
-                        border=ft.border.all(1, t["border"]),
-                        border_radius=10,
-                        padding=14,
-                        content=ft.Row(
-                            [
-                                ft.Column(
-                                    [
-                                        ft.Text(h.get("recipient", ""), size=15, weight=ft.FontWeight.BOLD, color=t["text_primary"]),
-                                        ft.Text(
-                                            f"{track_part}{h.get('city_to', '')} • ПВЗ: {h.get('pvz', '')} • Забор: {h.get('date', '')}",
-                                            size=13,
-                                            weight=_w_sub(t),
-                                            color=t["text_secondary"],
-                                        ),
-                                    ],
-                                    spacing=3,
-                                    expand=True,
-                                ),
-                                ft.Text(h.get("created_at", ""), size=12, weight=_w_sub(t), color=t["text_secondary"]),
-                                ft.Icon(
-                                    ft.icons.PRINT if h.get("printed") else ft.icons.WARNING,
-                                    color="#10b981" if h.get("printed") else "#f59e0b",
-                                ),
-                            ]
-                        ),
-                    )
-                )
-
-    history_divider = ft.Divider(height=1, color=th()["border"])
-    themed_dividers.append(history_divider)
-
-    history_tab = ft.Column(
-        expand=True,
-        spacing=12,
-        controls=[
-            ft.Row(
-                [
-                    ft.Icon(ft.icons.HISTORY, color="#10b981", size=24),
-                    history_title,
-                    ft.Container(expand=True),
-                    btn_clear_history,
-                ],
-                spacing=8,
-                vertical_alignment=ft.CrossAxisAlignment.CENTER,
-            ),
-            history_divider,
-            history_list,
-        ],
-    )
-    center_container = ft.Container(expand=True, padding=14, content=order_tab)
-
-    def show_order(_):
-        center_container.content = order_tab
-        page.update()
-
-    def show_tracks(_):
-        refresh_tracks()
-        center_container.content = tracks_tab
-        page.update()
-
-    def show_history(_):
-        refresh_history()
-        center_container.content = history_tab
-        page.update()
-
-    # --- ПЕРЕКЛЮЧАТЕЛЬ ТЕМ ---
-    dd_theme = styled_dd("Тема оформления", current_theme_name, list(THEMES.keys()), accent_key="order")
-
-    def on_theme_change(_):
-        nonlocal current_theme_name
-        current_theme_name = dd_theme.value
-        t = th()
-
-        page.theme_mode = t["mode"]
-        page.bgcolor = t["page_bg"]
-
-        left_sidebar.bgcolor = t["sidebar_bg"]
-        left_sidebar.border = ft.border.only(right=ft.BorderSide(1, t["border"]))
-        right_sidebar.bgcolor = t["sidebar_bg"]
-        right_sidebar.border = ft.border.only(left=ft.BorderSide(1, t["border"]))
-
-        top_header_card.bgcolor = t["card_bg"]
-        top_header_card.border = ft.border.all(1, t["border"])
-        pvz_box_container.bgcolor = t["input_bg"]
-        pvz_box_container.border = ft.border.all(1, t["border"])
-        pinned_footer.bgcolor = t["footer_bg"]
-        log_container.bgcolor = t["log_bg"]
-
-        for ctrl, akey, is_hl in themed_inputs:
-            acc = t["accents"][akey]
-            ctrl.fill_color = t.get("recip_input_bg", t["input_bg"]) if is_hl else t["input_bg"]
-            ctrl.border_color = acc if is_hl else t["input_border"]
-            ctrl.border_width = 2 if is_hl else 1
-            ctrl.focused_border_color = acc
-            ctrl.focused_border_width = 2.5 if is_hl else 2
-            ctrl.label_style = ft.TextStyle(
-                color=acc,
-                weight=ft.FontWeight.BOLD if is_hl else _w_label(t),
-                size=14 if is_hl else 13,
-            )
-            ctrl.text_style = ft.TextStyle(
-                color=t["text_primary"],
-                weight=ft.FontWeight.BOLD if is_hl else _w_input(t),
-                size=15,
-            )
-            if hasattr(ctrl, "hint_style"):
-                ctrl.hint_style = ft.TextStyle(color=t["text_secondary"], weight=_w_sub(t), size=13)
-
-        for cb, akey in themed_checkboxes:
-            cb.active_color = t["accents"][akey]
-            cb.label_style = ft.TextStyle(
-                color=t["text_checkbox"],
-                weight=_w_sub(t),
-                size=cb.label_style.size if cb.label_style else 13,
-            )
-
-        for box, ic, tx, akey, is_hl in themed_section_cards:
-            acc = t["accents"][akey]
-            if is_hl:
-                box.bgcolor = t.get("recip_card_bg", t["card_bg"])
-                box.border = ft.border.only(
-                    left=ft.BorderSide(6, acc),
-                    top=ft.BorderSide(2, acc),
-                    right=ft.BorderSide(2, acc),
-                    bottom=ft.BorderSide(2, acc),
-                )
-            else:
-                box.bgcolor = t["card_bg"]
-                box.border = ft.border.only(
-                    left=ft.BorderSide(4, acc),
-                    top=ft.BorderSide(1, t["border"]),
-                    right=ft.BorderSide(1, t["border"]),
-                    bottom=ft.BorderSide(1, t["border"]),
-                )
-            ic.color = acc
-            tx.color = acc
-
-        for box, ic, tx, akey in themed_sub_cards:
-            acc = t["accents"][akey]
-            box.bgcolor = t["subcard_bg"]
-            box.border = ft.border.all(1, acc)
-            ic.color = acc
-            tx.color = acc
-
-        for tx in themed_primary_texts:
-            tx.color = t["text_primary"]
-            tx.weight = ft.FontWeight.BOLD
-        for tx in themed_secondary_texts:
-            tx.color = t["text_secondary"]
-            tx.weight = _w_sub(t)
-        for tx, akey in themed_accent_texts:
-            tx.color = t["accents"][akey]
-        for dv in themed_dividers:
-            dv.color = t["border"]
-        for log_tx in log_view.controls:
-            if isinstance(log_tx, ft.Text):
-                if log_tx.data == "err":
-                    log_tx.color = "#ef4444"
-                    log_tx.weight = ft.FontWeight.BOLD
-                else:
-                    log_tx.color = t["text_primary"]
-                    log_tx.weight = _w_sub(t)
-
-        render_pvz_list()
-        refresh_recipients()
-        refresh_tracks()
-        refresh_history()
-        page.update()
-
-    dd_theme.on_change = on_theme_change
-
-    sumatra_ok = is_sumatra_ready()
-    sumatra_badge = ft.Container(
-        bgcolor="#0f2922" if sumatra_ok else "#2d1b1b",
-        border=ft.border.all(1, "#10b981" if sumatra_ok else "#ef4444"),
-        border_radius=8,
-        padding=10,
-        content=ft.Row(
-            [
-                ft.Icon(ft.icons.PRINT, size=16, color="#10b981" if sumatra_ok else "#ef4444"),
-                ft.Text(
-                    "Автопечать SumatraPDF готова" if sumatra_ok else "SumatraPDF.exe не найден",
-                    size=11,
-                    weight=ft.FontWeight.BOLD,
-                    color="#10b981" if sumatra_ok else "#ef4444",
-                ),
-            ]
-        ),
-    )
-
-    brand_title = ft.Text("СДЭК", weight=ft.FontWeight.BOLD, size=16, color=th()["text_primary"])
-    brand_sub = ft.Text("Выписка накладных", size=11, weight=_w_sub(th()), color=th()["text_secondary"])
-    nav_order_title = ft.Text("Электроконнект", size=13, weight=ft.FontWeight.BOLD, color=th()["text_primary"])
-    nav_order_sub = ft.Text("Оформление СДЭК", size=11, weight=_w_sub(th()), color=th()["text_secondary"])
-    nav_tracks_title = ft.Text("Треки", size=13, weight=ft.FontWeight.BOLD, color=th()["text_primary"])
-    nav_tracks_sub = ft.Text("Копировать за день", size=11, weight=_w_sub(th()), color=th()["text_secondary"])
-    nav_hist_title = ft.Text("История", size=13, weight=ft.FontWeight.BOLD, color=th()["text_primary"])
-    nav_hist_sub = ft.Text("Архив накладных", size=11, weight=_w_sub(th()), color=th()["text_secondary"])
-    themed_primary_texts.extend([brand_title, nav_order_title, nav_tracks_title, nav_hist_title])
-    themed_secondary_texts.extend([brand_sub, nav_order_sub, nav_tracks_sub, nav_hist_sub])
-
-    left_divider = ft.Divider(color=th()["border"])
-    themed_dividers.append(left_divider)
-
-    left_sidebar = ft.Container(
-        width=215,
-        bgcolor=th()["sidebar_bg"],
-        padding=12,
-        border=ft.border.only(right=ft.BorderSide(1, th()["border"])),
-        content=ft.Column(
-            [
-                ft.Row(
-                    [
-                        ft.Icon(ft.icons.LOCAL_SHIPPING, color="#10b981", size=26),
-                        ft.Column([brand_title, brand_sub], spacing=0),
-                    ]
-                ),
-                left_divider,
-                ft.ListTile(
-                    leading=ft.Icon(ft.icons.EDIT_DOCUMENT, color="#10b981"),
-                    title=nav_order_title,
-                    subtitle=nav_order_sub,
-                    on_click=show_order,
-                ),
-                ft.ListTile(
-                    leading=ft.Icon(ft.icons.RECEIPT_LONG, color="#10b981"),
-                    title=nav_tracks_title,
-                    subtitle=nav_tracks_sub,
-                    on_click=show_tracks,
-                ),
-                ft.ListTile(
-                    leading=ft.Icon(ft.icons.HISTORY, color="#94a3b8"),
-                    title=nav_hist_title,
-                    subtitle=nav_hist_sub,
-                    on_click=show_history,
-                ),
-                ft.Container(expand=True),
-                dd_theme,
-                sumatra_badge,
-            ],
-            spacing=10,
-        ),
-    )
-
-    right_sidebar = ft.Container(
-        width=340,
-        bgcolor=th()["sidebar_bg"],
-        padding=14,
-        border=ft.border.only(left=ft.BorderSide(1, th()["border"])),
-        content=ft.Column([recipients_header, tf_search, recipients_list], spacing=10),
-    )
-
-    page.add(ft.Row([left_sidebar, center_container, right_sidebar], expand=True, spacing=0))
-    refresh_recipients()
-    refresh_tracks()
-    refresh_history()
-
-
-if __name__ == "__main__":
-    ft.app(target=main)
+                wlog(f"ГОТОВО! Заказ {track_number} проведён и распечатан.")
+                page.wait_for_timeout(3000)
+            finally:
+                context.close()
+    finally:
+        _release_profile_slot(slot_id)
